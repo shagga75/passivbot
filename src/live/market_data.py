@@ -18,7 +18,7 @@ from live.market_snapshot import (
     is_owner_directed_backoff,
     select_dominant_backoff,
 )
-from ccxt.base.errors import NetworkError
+from ccxt.base.errors import InvalidNonce, NetworkError
 from utils import utc_ms
 
 
@@ -171,7 +171,9 @@ def market_snapshot_ticker_strategy(bot) -> str:
     return "bulk"
 
 
-async def partition_market_quotes(symbols, read, *, max_age_ms, priority_symbols=()):
+async def partition_market_quotes(
+    symbols, read, *, max_age_ms, priority_symbols=(), on_deferred_nonce=None
+):
     """Retry an incomplete cohort per symbol within half the quote lifetime."""
     try:
         return await read(symbols)
@@ -219,7 +221,14 @@ async def partition_market_quotes(symbols, read, *, max_age_ms, priority_symbols
     if structural is not None:
         raise structural
     if backoffs:
-        raise select_dominant_backoff(backoffs)
+        dominant = select_dominant_backoff(backoffs)
+        if not isinstance(dominant, InvalidNonce) and callable(on_deferred_nonce):
+            deferred_nonce = next(
+                (exc for exc in backoffs if isinstance(exc, InvalidNonce)), None
+            )
+            if deferred_nonce is not None:
+                on_deferred_nonce(deferred_nonce)
+        raise dominant
     return snapshots
 
 
@@ -312,9 +321,13 @@ async def filter_fresh_market_snapshot_creations(
         )
 
     try:
+        provider = getattr(bot, "market_snapshot_provider", None)
         snapshots = await partition_market_quotes(
-            symbols, read, max_age_ms=bot._live_market_snapshot_max_age_ms(),
+            symbols,
+            read,
+            max_age_ms=bot._live_market_snapshot_max_age_ms(),
             priority_symbols={order["symbol"] for order in orders if order.get("reduce_only")},
+            on_deferred_nonce=getattr(provider, "defer_pending_nonce", None),
         )
         bot._record_market_snapshot_surface(symbols, snapshots)
         invalid = bot._market_snapshot_signature_invalid(symbols)

@@ -2560,18 +2560,29 @@ async def test_r14_embargo_preserved_on_primary_success_shared_event_once_crosse
         err.retry_after_seconds = delay
         return err
 
-    # 1. Primary bulk success during an active 45s embargo must NOT clear the embargo
-    bulk_ok = {"ok": False}
+    # 1. An already-in-flight primary bulk success during an active 45s embargo must NOT clear the embargo
+    bulk_started = asyncio.Event()
+    bulk_release = asyncio.Event()
+    bulk_call_n = 0
     fb_wire_calls = 0
 
     async def _bulk_emb():
-        if not bulk_ok["ok"]:
+        nonlocal bulk_call_n
+        bulk_call_n += 1
+        if bulk_call_n == 1:
             raise NetworkError("bulk down")
+        bulk_started.set()
+        await bulk_release.wait()
         return {"A/USDT:USDT": {"bid": 10.0, "ask": 10.2, "last": 10.1}}
+
+    fb_in_flight = asyncio.Event()
+    fb_release = asyncio.Event()
 
     async def _fb_emb(ss):
         nonlocal fb_wire_calls
         fb_wire_calls += 1
+        fb_in_flight.set()
+        await fb_release.wait()
         raise _rl(45.0)
 
     p_emb = MarketSnapshotProvider(
@@ -2579,15 +2590,20 @@ async def test_r14_embargo_preserved_on_primary_success_shared_event_once_crosse
         fetch_tickers=_bulk_emb,
         fetch_fallback_tickers_for_symbols=_fb_emb,
     )
+    t_fb_emb = asyncio.create_task(p_emb.get_snapshots(["A/USDT:USDT"], max_age_ms=5_000))
+    await fb_in_flight.wait()
+    # Start an unrelated primary bulk request BEFORE the 45s backoff arrives
+    t_bulk_emb = asyncio.create_task(p_emb.get_snapshots(["A/USDT:USDT"], max_age_ms=5_000, refresh=True))
+    await bulk_started.wait()
+    # Now the fallback returns 45s 429, then the already-in-flight primary bulk completes cleanly
+    fb_release.set()
     with pytest.raises(RateLimitExceeded):
-        await p_emb.get_snapshots(["A/USDT:USDT"], max_age_ms=5_000)
+        await t_fb_emb
     assert fb_wire_calls == 1
-    # Unrelated primary bulk succeeds during embargo
-    bulk_ok["ok"] = True
-    got_ok = await p_emb.get_snapshots(["A/USDT:USDT"], max_age_ms=5_000, refresh=True)
+    bulk_release.set()
+    got_ok = await t_bulk_emb
     assert got_ok["A/USDT:USDT"].last == 10.1
-    # Next bulk fails while 45s embargo is still active -> 0 new fallback wire calls!
-    bulk_ok["ok"] = False
+    # Embargo remains active after the already-in-flight primary succeeded -> 0 new wire calls!
     with pytest.raises(RateLimitExceeded) as exc_emb:
         await p_emb.get_snapshots(["B/USDT:USDT"], max_age_ms=5_000, refresh=True)
     assert fb_wire_calls == 1
@@ -3318,3 +3334,147 @@ async def test_r19_hyperliquid_fallback_shared_gate_and_mixed_429_nonce_preserva
         await owner.acquire_quotes([])
     assert q_second.value is exc_nonce
     assert await owner.acquire_quotes([]) == {}
+
+
+@pytest.mark.asyncio
+async def test_r20_split_collectors_preserve_nonce_and_hyperliquid_provider_alias_embargo(monkeypatch):
+    """Verify ordinary & panic split collectors preserve InvalidNonce after timed 429, and Hyperliquid embargo blocks provider allMids aliases while preserving cache hits."""
+    from types import SimpleNamespace
+    from ccxt.base.errors import InvalidNonce, NetworkError, RateLimitExceeded
+    from live import market_data, market_snapshot as ms_mod
+    from passivbot import Passivbot
+
+    fake_now = {"t": 100.0}
+    monkeypatch.setattr(ms_mod.time, "monotonic", lambda: fake_now["t"])
+
+    def _rl(delay: float) -> RateLimitExceeded:
+        err = RateLimitExceeded(f"rl-{delay}")
+        err.retry_after_seconds = delay
+        return err
+
+    # 1. Mixed 429 + InvalidNonce across BOTH ordinary split (partition_market_quotes)
+    #    and protective panic split (calc_protective_panic_ideal_orders_orchestrator).
+    for mode in ("ordinary", "panic"):
+        fake_now["t"] = 100.0
+        exc_rl = _rl(45.0)
+        exc_nonce = InvalidNonce(f"drift-{mode}")
+        both = asyncio.Event()
+        seen_single = 0
+
+        async def _sym_batch(ss):
+            nonlocal seen_single
+            if len(ss) > 1:
+                raise NetworkError("cohort fail")
+            seen_single += 1
+            if seen_single == 2:
+                both.set()
+            await both.wait()
+            if ss[0] == "A/USDT:USDT":
+                raise exc_rl
+            raise exc_nonce
+
+        prov = MarketSnapshotProvider(
+            exchange_name="bitget",
+            fetch_tickers=None,
+            fetch_tickers_for_symbols=_sym_batch,
+            ticker_strategy="symbols",
+        )
+        bot = SimpleNamespace(
+            exchange="bitget",
+            market_snapshot_provider=prov,
+            positions={"A/USDT:USDT": {"long": {"size": 1.0}}, "B/USDT:USDT": {"long": {"size": 1.0}}},
+            open_orders={},
+            _live_market_snapshot_max_age_ms=lambda: 10_000,
+            _live_market_snapshot_fetch_max_age_ms=lambda: 5_000,
+            _log_symbols=lambda ss, limit=12: ",".join(list(ss)[:limit]),
+            _hsl_protective_unavailable_symbols=set(),
+            _record_market_snapshot_surface=lambda ss, snaps: None,
+            _emit_live_event=lambda *a, **k: None,
+        )
+        bot._get_orchestrator_market_snapshots = (
+            lambda ss, record_surface=True, refresh=False, prefer_symbols=False, allow_symbol_fallback=True: (
+                market_data.get_orchestrator_market_snapshots(
+                    bot,
+                    ss,
+                    refresh=refresh,
+                    prefer_symbols=prefer_symbols,
+                    allow_symbol_fallback=allow_symbol_fallback,
+                )
+            )
+        )
+        if mode == "ordinary":
+            with pytest.raises(RateLimitExceeded) as first_exc:
+                await Passivbot._get_ordinary_market_snapshots(
+                    bot, ["A/USDT:USDT", "B/USDT:USDT"], record_surface=False
+                )
+        else:
+            with pytest.raises(RateLimitExceeded) as first_exc:
+                await Passivbot.calc_protective_panic_ideal_orders_orchestrator(
+                    bot,
+                    target_psides_by_symbol={"A/USDT:USDT": {"long"}, "B/USDT:USDT": {"long"}},
+                )
+        assert first_exc.value is exc_rl
+        # During the embargo (t=101), timed embargo is still active (nonce stays deferred)
+        fake_now["t"] = 101.0
+        prov.raise_pending_failure()
+        # Once the 45s embargo expires (t=145.1), raise_pending_failure surfaces InvalidNonce
+        fake_now["t"] = 145.1
+        with pytest.raises(InvalidNonce) as nonce_raised:
+            prov.raise_pending_failure()
+        assert nonce_raised.value is exc_nonce
+
+    # 2. Hyperliquid: direct allMids 429 at t=100 (deadline=145) blocks provider's
+    #    fetch_tickers / allMids alias at t=101 while still serving fresh cache hits.
+    fake_now["t"] = 100.0
+    provider_all_mids_calls = 0
+    direct_all_mids_calls = 0
+
+    async def _hl_provider_tickers():
+        nonlocal provider_all_mids_calls
+        provider_all_mids_calls += 1
+        if provider_all_mids_calls == 1:
+            return {"CACHED/USDT:USDT": {"bid": 50.0, "ask": 50.2, "last": 50.1}}
+        if provider_all_mids_calls == 2:
+            raise NetworkError("primary transient")
+        return {"ETH/USDT:USDT": {"bid": 200.0, "ask": 200.2, "last": 200.1}}
+
+    async def _hl_direct_fetch(url, **kw):
+        nonlocal direct_all_mids_calls
+        direct_all_mids_calls += 1
+        raise _rl(45.0)
+
+    prov_hl = MarketSnapshotProvider(
+        exchange_name="hyperliquid",
+        fetch_tickers=_hl_provider_tickers,
+    )
+    bot_hl = SimpleNamespace(
+        exchange="hyperliquid",
+        market_snapshot_provider=prov_hl,
+        cca=SimpleNamespace(fetch=_hl_direct_fetch),
+        _hl_info_url=lambda: "https://example.invalid/info",
+        symbol_ids={"CACHED/USDT:USDT": "CACHED", "BTC/USDT:USDT": "BTC", "ETH/USDT:USDT": "ETH"},
+        _log_symbols=lambda ss, limit=12: ",".join(list(ss)[:limit]),
+    )
+    # Seed cache for CACHED
+    cached_init = await market_data.get_live_market_snapshots(bot_hl, ["CACHED/USDT:USDT"], max_age_ms=5_000)
+    assert cached_init["CACHED/USDT:USDT"].last == 50.1
+    assert provider_all_mids_calls == 1
+
+    # BTC fails primary transiently -> direct allMids hits 429 Retry-After: 45 at t=100 (deadline=145)
+    with pytest.raises(RateLimitExceeded) as hl_rl:
+        await market_data.get_live_market_snapshots(bot_hl, ["BTC/USDT:USDT"], max_age_ms=5_000)
+    assert direct_all_mids_calls == 1
+    assert ms_mod.quote_backoff_deadline_monotonic(hl_rl.value) == 145.0
+
+    # At t=101: fresh cache hit for CACHED still works without hitting transport
+    fake_now["t"] = 101.0
+    cached_during = await market_data.get_live_market_snapshots(bot_hl, ["CACHED/USDT:USDT"], max_age_ms=5_000)
+    assert cached_during["CACHED/USDT:USDT"].last == 50.1
+    assert provider_all_mids_calls == 2
+
+    # At t=101: uncached ETH must NOT bypass embargo via provider's fetch_tickers / allMids alias!
+    with pytest.raises(RateLimitExceeded) as hl_blocked:
+        await market_data.get_live_market_snapshots(bot_hl, ["ETH/USDT:USDT"], max_age_ms=5_000)
+    assert hl_blocked.value is hl_rl.value
+    assert provider_all_mids_calls == 2
+    assert direct_all_mids_calls == 1

@@ -264,6 +264,7 @@ class MarketSnapshotProvider:
         self._fetch_task: Optional[asyncio.Task] = None
         self._symbol_fetch_tasks: dict[tuple, asyncio.Task] = {}
         self._pending_failures: dict[asyncio.Task, Exception] = {}
+        self._deferred_nonce: Optional[BaseException] = None
         self._observed_tasks = weakref.WeakSet()
         self._fallback_tasks = weakref.WeakSet()
         self._fallback_gate = FallbackRequestGate(max_concurrency=1)
@@ -272,6 +273,16 @@ class MarketSnapshotProvider:
         self._active_readers: dict[asyncio.Task, int] = {}
         self._closing = False
         self._shutdown_tasks: tuple[asyncio.Task, ...] = ()
+
+    def defer_pending_nonce(self, exc: BaseException) -> None:
+        if isinstance(exc, InvalidNonce) and self._deferred_nonce is None:
+            self._deferred_nonce = exc
+
+    def _active_explicit_embargo(self) -> Optional[BaseException]:
+        active = self._fallback_gate.active_backoff()
+        if active is not None and quote_backoff_deadline_monotonic(active) is not None:
+            return active
+        return None
 
     def set_fallback_observer(
         self, observer: Optional[Callable[[dict[str, Any]], None]]
@@ -839,6 +850,9 @@ class MarketSnapshotProvider:
             return {}
         task = self._fetch_task
         if task is None or task.done():
+            embargo = self._active_explicit_embargo()
+            if embargo is not None:
+                raise embargo
             task = asyncio.create_task(self._fetch_validated(self._fetch_tickers))
             self._fetch_task = task
             def finished(done):
@@ -866,6 +880,9 @@ class MarketSnapshotProvider:
             key = (requested, max_age_ms)
         task = self._symbol_fetch_tasks.get(key)
         if task is None or task.done():
+            embargo = self._active_explicit_embargo()
+            if embargo is not None:
+                raise embargo
             task = asyncio.create_task(self._fetch_validated(fetcher, list(requested), **options))
             self._symbol_fetch_tasks[key] = task
             def finished(done):
@@ -938,10 +955,11 @@ class MarketSnapshotProvider:
             structural = [exc for exc in failures if not is_owner_directed_backoff(exc)]
             if backoffs and not structural:
                 dominant = select_dominant_backoff(backoffs)
-                for task, exc in popped:
-                    if isinstance(exc, InvalidNonce) and exc is not dominant:
-                        self._pending_failures[task] = exc
-                        break
+                if not isinstance(dominant, InvalidNonce):
+                    for _task, exc in popped:
+                        if isinstance(exc, InvalidNonce):
+                            self.defer_pending_nonce(exc)
+                            break
                 raise dominant
             # A reader or lifecycle boundary receives every concurrent outcome.
             # Keep diagnostics bounded and free of connector exception text.
@@ -951,6 +969,12 @@ class MarketSnapshotProvider:
                 len(failures), ",".join(error_types[:12]),
             )
             raise ExceptionGroup("concurrent quote request failures", failures)
+        if self._deferred_nonce is not None and (
+            self._closing or self._active_explicit_embargo() is None
+        ):
+            nonce = self._deferred_nonce
+            self._deferred_nonce = None
+            raise nonce
 
     def _ensure_open(self) -> None:
         if self._closing:

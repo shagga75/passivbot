@@ -14597,7 +14597,22 @@ class Passivbot:
                 if structural is not None:
                     raise structural
                 if backoffs:
-                    raise market_data.select_dominant_backoff(backoffs)
+                    dominant = market_data.select_dominant_backoff(backoffs)
+                    if not isinstance(dominant, market_data.InvalidNonce):
+                        deferred_nonce = next(
+                            (
+                                exc
+                                for exc in backoffs
+                                if isinstance(exc, market_data.InvalidNonce)
+                            ),
+                            None,
+                        )
+                        if deferred_nonce is not None:
+                            provider = getattr(self, "market_snapshot_provider", None)
+                            defer_fn = getattr(provider, "defer_pending_nonce", None)
+                            if callable(defer_fn):
+                                defer_fn(deferred_nonce)
+                    raise dominant
             unavailable = set(symbols) - set(market_snapshots)
             self._hsl_protective_unavailable_symbols.update(unavailable)
             logging.warning(
@@ -19145,7 +19160,11 @@ class Passivbot:
         }
         managed.update(symbol for symbol, orders in self.open_orders.items() if orders)
         quotes = await market_data.partition_market_quotes(
-            symbols, read, max_age_ms=max_age, priority_symbols=managed
+            symbols,
+            read,
+            max_age_ms=max_age,
+            priority_symbols=managed,
+            on_deferred_nonce=getattr(provider, "defer_pending_nonce", None),
         )
         now = utc_ms()
         quotes = {
