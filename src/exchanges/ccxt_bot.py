@@ -1268,10 +1268,13 @@ class CCXTBot(Passivbot):
         )
         return result
 
-    async def fetch_fallback_tickers_for_symbols(self, symbols: list[str]) -> dict:
+    async def fetch_fallback_tickers_for_symbols(
+        self, symbols: list[str], *, request_gate=None
+    ) -> dict:
         """Fetch bounded per-symbol tickers when the bulk endpoint fails."""
         from ccxt.base.errors import NetworkError, NotSupported
         from live.market_snapshot import (
+            FallbackRequestGate,
             MarketSnapshotUnavailable,
             is_owner_directed_backoff,
             select_dominant_backoff,
@@ -1290,23 +1293,14 @@ class CCXTBot(Passivbot):
             raise MarketSnapshotUnavailable(
                 f"{self.exchange}: refusing single-symbol ticker fan-out for {len(ordered)} symbols"
             )
-        sem = asyncio.Semaphore(4)
-        backoff_exc: BaseException | None = None
+        gate = request_gate or FallbackRequestGate(max_concurrency=4)
 
         async def _one(symbol: str):
-            nonlocal backoff_exc
-            if backoff_exc is not None:
+            active = gate.active_backoff()
+            if active is not None:
                 return symbol, None, None
-            async with sem:
-                if backoff_exc is not None:
-                    return symbol, None, None
-                try:
-                    raw = await self.cca.fetch_ticker(symbol)
-                except BaseException as exc:
-                    if is_owner_directed_backoff(exc):
-                        backoff_exc = exc
-                    raise
-                received_ms = int(utc_ms())
+            raw = await gate.run(lambda: self.cca.fetch_ticker(symbol))
+            received_ms = int(utc_ms())
             return symbol, raw, received_ms
 
         results = await asyncio.gather(*(_one(sym) for sym in ordered), return_exceptions=True)
@@ -1335,6 +1329,9 @@ class CCXTBot(Passivbot):
             received_ms_by_sym[sym] = received_ms
         if structural is not None:
             raise structural
+        active = gate.active_backoff()
+        if active is not None:
+            backoffs.append(active)
         if backoffs:
             raise select_dominant_backoff(backoffs)
         if not fetched and first_transient is not None:

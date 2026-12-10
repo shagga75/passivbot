@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import math
 import time
@@ -58,6 +59,65 @@ def select_dominant_backoff(backoffs: Iterable[BaseException]) -> BaseException:
     )
 
 
+class FallbackRequestGate:
+    """Provider-owned concurrency permit and immediate backoff gate per wire request."""
+
+    def __init__(self, *, max_concurrency: int = 4) -> None:
+        self._semaphore = asyncio.Semaphore(max(1, int(max_concurrency)))
+        self._backoff_state: Optional[tuple[float, BaseException]] = None
+
+    def active_backoff(self) -> Optional[BaseException]:
+        state = self._backoff_state
+        if state is None:
+            return None
+        until, exc = state
+        if time.monotonic() < until:
+            return exc
+        self._backoff_state = None
+        return None
+
+    def record_backoff(self, exc: BaseException) -> None:
+        delay = max(1.0, _backoff_retry_after_seconds(exc))
+        until = time.monotonic() + delay
+        prev = self.active_backoff()
+        if prev is not None and self._backoff_state is not None:
+            prev_until, _ = self._backoff_state
+            self._backoff_state = (
+                max(prev_until, until),
+                select_dominant_backoff((prev, exc)),
+            )
+        else:
+            self._backoff_state = (until, exc)
+
+    def clear_backoff(self) -> None:
+        self._backoff_state = None
+
+    async def run(self, request_factory: Callable[[], Awaitable[Any]]) -> Any:
+        active = self.active_backoff()
+        if active is not None:
+            raise active
+        async with self._semaphore:
+            active = self.active_backoff()
+            if active is not None:
+                raise active
+            try:
+                return await request_factory()
+            except BaseException as exc:
+                if is_owner_directed_backoff(exc):
+                    self.record_backoff(exc)
+                raise
+
+
+def _callable_accepts_kwarg(fn: Any, name: str) -> bool:
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return name in params or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+    )
+
+
 class MarketSnapshotPayloadError(RuntimeError):
     """Provider-generated structural error with a safe actionable diagnostic."""
 
@@ -109,6 +169,7 @@ class MarketSnapshotProvider:
         fetch_fallback_tickers_for_symbols: Optional[SymbolTickerFetcher] = None,
         ticker_strategy: str = "bulk",
         cache_sink: Optional[CacheSink] = None,
+        fallback_observer: Optional[Callable[[dict[str, Any]], None]] = None,
         logger: Optional[logging.Logger] = None,
     ) -> None:
         self.exchange_name = str(exchange_name or "").lower()
@@ -120,6 +181,7 @@ class MarketSnapshotProvider:
         if self._ticker_strategy not in {"bulk", "symbols"}:
             self._ticker_strategy = "bulk"
         self._cache_sink = cache_sink
+        self._fallback_observer = fallback_observer
         self._log = logger or logging.getLogger("passivbot.market_snapshot")
         self._cache: dict[str, MarketSnapshot] = {}
         self._cache_generation: int = 0
@@ -129,11 +191,16 @@ class MarketSnapshotProvider:
         self._pending_failures: dict[asyncio.Task, Exception] = {}
         self._observed_tasks = weakref.WeakSet()
         self._fallback_tasks = weakref.WeakSet()
-        self._fallback_semaphore = asyncio.Semaphore(4)
-        self._fallback_backoff_state: Optional[tuple[float, BaseException]] = None
+        self._fallback_gate = FallbackRequestGate(max_concurrency=4)
+        self._fallback_consecutive_count: int = 0
         self._active_readers: dict[asyncio.Task, int] = {}
         self._closing = False
         self._shutdown_tasks: tuple[asyncio.Task, ...] = ()
+
+    def set_fallback_observer(
+        self, observer: Optional[Callable[[dict[str, Any]], None]]
+    ) -> None:
+        self._fallback_observer = observer
 
     def cache_generation(self) -> int:
         return self._cache_generation
@@ -150,28 +217,50 @@ class MarketSnapshotProvider:
             return None
         return self.get_cached(symbol, now_ms=now_ms, max_age_ms=max_age_ms)
 
-    def _active_fallback_backoff(self) -> Optional[BaseException]:
-        state = self._fallback_backoff_state
-        if state is None:
-            return None
-        until, exc = state
-        if time.monotonic() < until:
-            return exc
-        self._fallback_backoff_state = None
-        return None
+    def _emit_fallback_event(self, payload: dict[str, Any]) -> None:
+        observer = self._fallback_observer
+        if callable(observer):
+            try:
+                observer(dict(payload))
+                return
+            except Exception as exc:
+                self._log.debug(
+                    "[market] fallback observer failed | error_type=%s action=log_direct",
+                    bounded_exception_type(exc),
+                )
+        status = str(payload.get("status") or "degraded")
+        level_fn = self._log.info if status == "recovered" else self._log.warning
+        level_fn(
+            "[market] snapshot fallback %s | exchange=%s reason=%s primary=%s "
+            "requested=%s recovered=%s consecutive=%s error_type=%s",
+            status,
+            payload.get("exchange", self.exchange_name),
+            payload.get("reason_code", ""),
+            payload.get("primary_source", ""),
+            payload.get("requested_count", 0),
+            payload.get("recovered_count", 0),
+            payload.get("consecutive_count", 0),
+            payload.get("error_type", "none"),
+        )
 
-    def _record_fallback_backoff(self, exc: BaseException) -> None:
-        delay = max(1.0, _backoff_retry_after_seconds(exc))
-        until = time.monotonic() + delay
-        prev = self._active_fallback_backoff()
-        if prev is not None and self._fallback_backoff_state is not None:
-            prev_until, _ = self._fallback_backoff_state
-            self._fallback_backoff_state = (
-                max(prev_until, until),
-                select_dominant_backoff((prev, exc)),
+    def _record_primary_recovery(self, primary_source: str) -> None:
+        self._fallback_gate.clear_backoff()
+        if self._fallback_consecutive_count > 0:
+            prior = self._fallback_consecutive_count
+            self._fallback_consecutive_count = 0
+            self._emit_fallback_event(
+                {
+                    "status": "recovered",
+                    "reason_code": "market_snapshot_fallback_recovered",
+                    "exchange": self.exchange_name,
+                    "primary_source": primary_source,
+                    "fallback_source": "fetch_tickers_symbols",
+                    "requested_count": 0,
+                    "recovered_count": 0,
+                    "consecutive_count": prior,
+                    "error_type": "none",
+                }
             )
-        else:
-            self._fallback_backoff_state = (until, exc)
 
     def get_cached(self, symbol: str, *, now_ms: int, max_age_ms: int) -> Optional[MarketSnapshot]:
         snap = self._cache.get(symbol)
@@ -368,7 +457,11 @@ class MarketSnapshotProvider:
         )
 
     async def _fetch_fallback_tickers_for_symbols_shared(
-        self, symbols: list[str]
+        self,
+        symbols: list[str],
+        *,
+        primary_source: str = "fetch_tickers",
+        error_type: str = "none",
     ) -> dict[str, Any]:
         self._ensure_open()
         self.raise_pending_failure()
@@ -377,30 +470,48 @@ class MarketSnapshotProvider:
             return {}
         requested = tuple(dict.fromkeys(str(symbol) for symbol in symbols if symbol))
         if len(requested) > 20:
+            self._emit_fallback_event(
+                {
+                    "status": "skipped",
+                    "reason_code": "market_snapshot_fallback_blocked",
+                    "exchange": self.exchange_name,
+                    "primary_source": primary_source,
+                    "fallback_source": "fetch_tickers_symbols",
+                    "requested_count": len(requested),
+                    "recovered_count": 0,
+                    "budget_limit": 20,
+                    "consecutive_count": self._fallback_consecutive_count,
+                    "error_type": error_type,
+                }
+            )
             raise MarketSnapshotUnavailable(
                 f"[market] refusing single-symbol ticker fan-out for {self.exchange_name}; "
                 f"symbols={len(requested)}"
             )
-        active_backoff = self._active_fallback_backoff()
+        active_backoff = self._fallback_gate.active_backoff()
         if active_backoff is not None:
             raise active_backoff
         key = ("fallback", requested)
         task = self._symbol_fetch_tasks.get(key)
         if task is None or task.done():
+            accepts_gate = _callable_accepts_kwarg(fetcher, "request_gate")
+
             async def _run_guarded() -> dict[str, Any]:
-                active = self._active_fallback_backoff()
-                if active is not None:
-                    raise active
-                async with self._fallback_semaphore:
-                    active = self._active_fallback_backoff()
+                if accepts_gate:
+                    active = self._fallback_gate.active_backoff()
                     if active is not None:
                         raise active
                     try:
-                        return await self._fetch_validated(fetcher, list(requested))
+                        return await self._fetch_validated(
+                            fetcher, list(requested), request_gate=self._fallback_gate
+                        )
                     except BaseException as exc:
                         if is_owner_directed_backoff(exc):
-                            self._record_fallback_backoff(exc)
+                            self._fallback_gate.record_backoff(exc)
                         raise
+                return await self._fallback_gate.run(
+                    lambda: self._fetch_validated(fetcher, list(requested))
+                )
 
             task = asyncio.create_task(_run_guarded())
             self._symbol_fetch_tasks[key] = task
@@ -414,7 +525,7 @@ class MarketSnapshotProvider:
             task.add_done_callback(finished)
         return await self._await_shared(task)
 
-    def _has_usable_requested_ticker(
+    def _count_usable_requested_tickers(
         self,
         fetched: dict[str, Any],
         missing: list[str],
@@ -422,7 +533,8 @@ class MarketSnapshotProvider:
         now_ms: int,
         max_age_ms: int,
         source: str,
-    ) -> bool:
+    ) -> int:
+        usable = 0
         for symbol in missing:
             if symbol not in fetched:
                 continue
@@ -430,8 +542,35 @@ class MarketSnapshotProvider:
                 symbol, fetched[symbol], fetched_ms=now_ms, source=source
             )
             if snap is not None and snap.is_fresh(now_ms, max_age_ms):
-                return True
-        return False
+                usable += 1
+        return usable
+
+    def _record_fallback_used(
+        self,
+        *,
+        primary_source: str,
+        requested_count: int,
+        recovered_count: int,
+        max_age_ms: int,
+        error_type: str,
+    ) -> None:
+        if recovered_count <= 0:
+            return
+        self._fallback_consecutive_count += 1
+        self._emit_fallback_event(
+            {
+                "status": "degraded",
+                "reason_code": "market_snapshot_fallback_used",
+                "exchange": self.exchange_name,
+                "primary_source": primary_source,
+                "fallback_source": "fetch_tickers_symbols",
+                "requested_count": int(requested_count),
+                "recovered_count": int(recovered_count),
+                "consecutive_count": self._fallback_consecutive_count,
+                "max_age_ms": int(max_age_ms),
+                "error_type": error_type,
+            }
+        )
 
     async def _fetch_symbol_batch_with_fallback(
         self,
@@ -444,7 +583,7 @@ class MarketSnapshotProvider:
             fetched = await self._fetch_tickers_for_symbols_shared(
                 symbols, max_age_ms=max_age_ms
             )
-            self._fallback_backoff_state = None
+            self._record_primary_recovery("fetch_tickers_symbols")
             return fetched
         except (MarketSnapshotUnavailable, NetworkError, OSError) as exc:
             if (
@@ -454,17 +593,37 @@ class MarketSnapshotProvider:
                 or self._fetch_fallback_tickers_for_symbols is None
             ):
                 raise
-            self._log.warning(
-                "[market] symbol-batch ticker snapshot fetch failed; falling back to per-symbol tickers | "
-                "exchange=%s symbols=%s error_type=%s action=fallback_symbols",
+            err_type = bounded_exception_type(exc)
+            self._log.debug(
+                "[market] symbol-batch ticker snapshot fetch failed; trying per-symbol fallback | "
+                "exchange=%s symbols=%s error_type=%s",
                 self.exchange_name,
                 len(symbols),
-                bounded_exception_type(exc),
+                err_type,
             )
             try:
-                return await self._fetch_fallback_tickers_for_symbols_shared(symbols)
+                fetched = await self._fetch_fallback_tickers_for_symbols_shared(
+                    symbols,
+                    primary_source="fetch_tickers_symbols",
+                    error_type=err_type,
+                )
             except NotSupported:
                 raise exc
+            usable = self._count_usable_requested_tickers(
+                fetched,
+                symbols,
+                now_ms=int(utc_ms()),
+                max_age_ms=max_age_ms,
+                source="fetch_tickers_symbols",
+            )
+            self._record_fallback_used(
+                primary_source="fetch_tickers_symbols",
+                requested_count=len(symbols),
+                recovered_count=usable,
+                max_age_ms=max_age_ms,
+                error_type=err_type,
+            )
+            return fetched
 
     async def _fetch_tickers_for_missing(
         self,
@@ -490,7 +649,11 @@ class MarketSnapshotProvider:
         ):
             fetched = None
             try:
-                fetched = await self._fetch_fallback_tickers_for_symbols_shared(missing)
+                fetched = await self._fetch_fallback_tickers_for_symbols_shared(
+                    missing,
+                    primary_source="split_prefer_symbols",
+                    error_type="primary_split",
+                )
             except (MarketSnapshotUnavailable, NetworkError, OSError, NotSupported) as exc:
                 if self._closing or is_owner_directed_backoff(exc):
                     raise
@@ -501,21 +664,28 @@ class MarketSnapshotProvider:
                         ) from exc
                     raise
             if fetched is not None:
-                if (
-                    self._has_usable_requested_ticker(
-                        fetched,
-                        missing,
-                        now_ms=int(utc_ms()),
+                usable = self._count_usable_requested_tickers(
+                    fetched,
+                    missing,
+                    now_ms=int(utc_ms()),
+                    max_age_ms=max_age_ms,
+                    source="fetch_tickers_symbols",
+                )
+                if usable > 0:
+                    self._record_fallback_used(
+                        primary_source="split_prefer_symbols",
+                        requested_count=len(missing),
+                        recovered_count=usable,
                         max_age_ms=max_age_ms,
-                        source="fetch_tickers_symbols",
+                        error_type="primary_split",
                     )
-                    or (self._fetch_tickers is None and not self._has_symbol_fetcher())
-                ):
+                    return fetched, "fetch_tickers_symbols"
+                if self._fetch_tickers is None and not self._has_symbol_fetcher():
                     return fetched, "fetch_tickers_symbols"
         if self._fetch_tickers is not None:
             try:
                 fetched = await self._fetch_tickers_shared()
-                self._fallback_backoff_state = None
+                self._record_primary_recovery("fetch_tickers")
                 return fetched, "fetch_tickers"
             except (MarketSnapshotUnavailable, NetworkError, OSError) as exc:
                 if (
@@ -526,18 +696,37 @@ class MarketSnapshotProvider:
                     or self._fetch_fallback_tickers_for_symbols is None
                 ):
                     raise
-                self._log.warning(
-                    "[market] bulk ticker snapshot fetch failed; falling back to per-symbol tickers | "
-                    "exchange=%s symbols=%s error_type=%s action=fallback_symbols",
+                err_type = bounded_exception_type(exc)
+                self._log.debug(
+                    "[market] bulk ticker snapshot fetch failed; trying per-symbol fallback | "
+                    "exchange=%s symbols=%s error_type=%s",
                     self.exchange_name,
                     len(missing),
-                    bounded_exception_type(exc),
+                    err_type,
                 )
                 try:
-                    fetched = await self._fetch_fallback_tickers_for_symbols_shared(missing)
-                    return fetched, "fetch_tickers_symbols"
+                    fetched = await self._fetch_fallback_tickers_for_symbols_shared(
+                        missing,
+                        primary_source="fetch_tickers",
+                        error_type=err_type,
+                    )
                 except NotSupported:
                     raise exc
+                usable = self._count_usable_requested_tickers(
+                    fetched,
+                    missing,
+                    now_ms=int(utc_ms()),
+                    max_age_ms=max_age_ms,
+                    source="fetch_tickers_symbols",
+                )
+                self._record_fallback_used(
+                    primary_source="fetch_tickers",
+                    requested_count=len(missing),
+                    recovered_count=usable,
+                    max_age_ms=max_age_ms,
+                    error_type=err_type,
+                )
+                return fetched, "fetch_tickers_symbols"
         fetched = await self._fetch_symbol_batch_with_fallback(
             missing,
             max_age_ms=max_age_ms,

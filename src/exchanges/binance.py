@@ -441,10 +441,13 @@ class BinanceBot(CCXTBot):
                 tickers[symbol] = {"bid": bid, "ask": ask, "last": 0.5 * bid + 0.5 * ask}
         return tickers
 
-    async def fetch_fallback_tickers_for_symbols(self, symbols: list[str]) -> dict:
+    async def fetch_fallback_tickers_for_symbols(
+        self, symbols: list[str], *, request_gate=None
+    ) -> dict:
         """Binance: Bounded per-symbol bookTicker fallback when bulk bookTicker fails."""
         from ccxt.base.errors import NetworkError
         from live.market_snapshot import (
+            FallbackRequestGate,
             MarketSnapshotUnavailable,
             is_owner_directed_backoff,
             select_dominant_backoff,
@@ -457,26 +460,19 @@ class BinanceBot(CCXTBot):
             raise MarketSnapshotUnavailable(
                 f"binance: refusing single-symbol bookTicker fan-out for {len(ordered)} symbols"
             )
-        sem = asyncio.Semaphore(4)
-        backoff_exc: BaseException | None = None
+        gate = request_gate or FallbackRequestGate(max_concurrency=4)
 
         async def _one(symbol: str):
-            nonlocal backoff_exc
-            if backoff_exc is not None:
+            active = gate.active_backoff()
+            if active is not None:
                 return symbol, None, None, None
             market_id = self.symbol_ids.get(symbol)
             if not market_id:
                 return symbol, None, None, None
-            async with sem:
-                if backoff_exc is not None:
-                    return symbol, None, None, None
-                try:
-                    raw = await self.cca.fapipublic_get_ticker_bookticker({"symbol": market_id})
-                except BaseException as exc:
-                    if is_owner_directed_backoff(exc):
-                        backoff_exc = exc
-                    raise
-                received_ms = int(utc_ms())
+            raw = await gate.run(
+                lambda: self.cca.fapipublic_get_ticker_bookticker({"symbol": market_id})
+            )
+            received_ms = int(utc_ms())
             return symbol, market_id, raw, received_ms
 
         results = await asyncio.gather(*(_one(sym) for sym in ordered), return_exceptions=True)
@@ -514,6 +510,9 @@ class BinanceBot(CCXTBot):
             }
         if structural is not None:
             raise structural
+        active = gate.active_backoff()
+        if active is not None:
+            backoffs.append(active)
         if backoffs:
             raise select_dominant_backoff(backoffs)
         if not tickers and first_transient is not None:

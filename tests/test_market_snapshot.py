@@ -2330,3 +2330,184 @@ async def test_r12_protective_budget_prefer_fallback_same_ms_refresh_and_missing
     got_miss = await p_miss.get_snapshots(["A/USDT:USDT", "B/USDT:USDT"], max_age_ms=5_000)
     assert got_miss["A/USDT:USDT"].last == 10.1
     assert got_miss["B/USDT:USDT"].last == 20.1
+
+
+@pytest.mark.asyncio
+async def test_r13_shared_wire_gate_lighter_opt_out_and_structured_fallback_events():
+    """Verify shared wire-level gate across overlapping cohorts, Lighter opt-out, and structured fallback events."""
+    from types import SimpleNamespace
+    from ccxt.base.errors import NetworkError, RateLimitExceeded
+    from exchanges.binance import BinanceBot
+    from exchanges.ccxt_bot import CCXTBot
+    from exchanges.lighter import LighterBot
+    from live.event_bus import EventTypes, LiveEvent, ReasonCodes, format_console_event
+    from passivbot import Passivbot
+
+    def _rl(delay: float) -> RateLimitExceeded:
+        err = RateLimitExceeded(f"rl-{delay}")
+        err.retry_after_seconds = delay
+        return err
+
+    # 1. Overlapping 8-symbol cohorts on ONE provider stay <=4 concurrent wire calls
+    #    and start 0 new wire calls after the first 45s backoff (Binance + generic CCXT/Bybit).
+    for exchange in ("binance", "bybit"):
+        c1 = [f"A{i}/USDT:USDT" for i in range(8)]
+        c2 = [f"B{i}/USDT:USDT" for i in range(8)]
+        all_syms = c1 + c2
+        in_flight = 0
+        max_in_flight = 0
+        started_after_rl = 0
+        rl_seen = False
+        first_rl_sent = asyncio.Event()
+
+        async def _wire(sym_id):
+            nonlocal in_flight, max_in_flight, started_after_rl, rl_seen
+            if rl_seen:
+                started_after_rl += 1
+            in_flight += 1
+            max_in_flight = max(max_in_flight, in_flight)
+            try:
+                if not rl_seen:
+                    await asyncio.sleep(0.01)
+                    rl_seen = True
+                    first_rl_sent.set()
+                    raise _rl(45.0)
+                await first_rl_sent.wait()
+                await asyncio.sleep(0.02)
+                if exchange == "binance":
+                    return {"symbol": sym_id, "bidPrice": "10.0", "askPrice": "10.2"}
+                return {"symbol": sym_id, "bid": 10.0, "ask": 10.2, "last": 10.1}
+            finally:
+                in_flight -= 1
+
+        if exchange == "binance":
+            bot = BinanceBot.__new__(BinanceBot)
+            bot.exchange = "binance"
+            bot.markets_dict = {s: {"id": s.split("/")[0] + "USDT"} for s in all_syms}
+            bot.symbol_ids = {s: s.split("/")[0] + "USDT" for s in all_syms}
+            bot.cca = SimpleNamespace(
+                fapipublic_get_ticker_bookticker=lambda params: _wire(params["symbol"])
+            )
+            fb_fn = bot.fetch_fallback_tickers_for_symbols
+        else:
+            bot = CCXTBot.__new__(CCXTBot)
+            bot.exchange = "bybit"
+            bot.markets_dict = {s: {"id": s} for s in all_syms}
+            bot.cca = SimpleNamespace(
+                has={"fetchTicker": True},
+                fetch_ticker=lambda sym: _wire(sym),
+            )
+            fb_fn = bot.fetch_fallback_tickers_for_symbols
+
+        prov = MarketSnapshotProvider(
+            exchange_name=exchange,
+            fetch_tickers=lambda: (_ for _ in ()).throw(NetworkError("bulk down")),
+            fetch_fallback_tickers_for_symbols=fb_fn,
+        )
+        res1, res2 = await asyncio.gather(
+            prov.get_snapshots(c1, max_age_ms=5_000),
+            prov.get_snapshots(c2, max_age_ms=5_000),
+            return_exceptions=True,
+        )
+        assert max_in_flight <= 4, f"{exchange} peak concurrency {max_in_flight} > 4"
+        assert started_after_rl == 0, f"{exchange} started {started_after_rl} wire calls after 45s RL"
+        assert isinstance(res1, RateLimitExceeded) and getattr(res1, "retry_after_seconds", None) == 45.0
+        assert isinstance(res2, RateLimitExceeded) and getattr(res2, "retry_after_seconds", None) == 45.0
+
+    # 2. Lighter opts out of ticker-only fallback
+    assert LighterBot.fetch_fallback_tickers_for_symbols is None
+    lighter_bot = LighterBot.__new__(LighterBot)
+    assert getattr(lighter_bot, "fetch_fallback_tickers_for_symbols", None) is None
+
+    # 3. Structured market.snapshot_fallback events distinguish used, blocked, and recovered
+    emitted_events: list[LiveEvent] = []
+
+    def _emit_live_event(event_type, *, level="info", component="", tags=(), cycle_id=None, status=None, reason_code=None, data=None, **kw):
+        ev = LiveEvent(
+            event_type=event_type,
+            level=level,
+            component=component,
+            tags=tuple(tags),
+            cycle_id=cycle_id,
+            status=status,
+            reason_code=reason_code,
+            data=dict(data or {}),
+        )
+        emitted_events.append(ev)
+        return ev
+
+    obs_bot = SimpleNamespace(
+        exchange="gateio",
+        _emit_live_event=_emit_live_event,
+        _current_live_event_cycle_id="c1",
+    )
+    obs_bot._handle_market_snapshot_fallback_event = (
+        lambda payload: Passivbot._handle_market_snapshot_fallback_event(obs_bot, payload)
+    )
+
+    bulk_mode = {"fail": True}
+    fb_mode = {"empty": False}
+
+    async def _bulk():
+        if bulk_mode["fail"]:
+            raise NetworkError("bulk down")
+        return {
+            "A/USDT:USDT": {"bid": 10.0, "ask": 10.2, "last": 10.1},
+            "B/USDT:USDT": {"bid": 20.0, "ask": 20.2, "last": 20.1},
+        }
+
+    async def _fb(ss):
+        if fb_mode["empty"]:
+            return {}
+        return {s: {"bid": 10.0, "ask": 10.2, "last": 10.1} for s in ss}
+
+    p_ev = MarketSnapshotProvider(
+        exchange_name="gateio",
+        fetch_tickers=_bulk,
+        fetch_fallback_tickers_for_symbols=_fb,
+    )
+    p_ev.set_fallback_observer(obs_bot._handle_market_snapshot_fallback_event)
+
+    # 3a. >20 symbols blocked
+    with pytest.raises(MarketSnapshotUnavailable):
+        await p_ev.get_snapshots([f"X{i}/USDT:USDT" for i in range(21)], max_age_ms=5_000)
+    assert len(emitted_events) == 1
+    assert emitted_events[-1].event_type == EventTypes.MARKET_SNAPSHOT_FALLBACK
+    assert emitted_events[-1].status == "skipped"
+    assert emitted_events[-1].reason_code == ReasonCodes.MARKET_SNAPSHOT_FALLBACK_BLOCKED
+    assert emitted_events[-1].data["budget_limit"] == 20
+    assert "[market] snapshot_fallback status=skipped" in format_console_event(emitted_events[-1])
+
+    # 3b. Empty/unusable fallback must NOT emit a "used" event
+    fb_mode["empty"] = True
+    with pytest.raises(MarketSnapshotUnavailable):
+        await p_ev.get_snapshots(["A/USDT:USDT"], max_age_ms=5_000)
+    assert len(emitted_events) == 1
+
+    # 3c. Successful fallback use emits degraded/used with incrementing consecutive_count
+    fb_mode["empty"] = False
+    await p_ev.get_snapshots(["A/USDT:USDT", "B/USDT:USDT"], max_age_ms=5_000, refresh=True)
+    assert len(emitted_events) == 2
+    assert emitted_events[-1].status == "degraded"
+    assert emitted_events[-1].reason_code == ReasonCodes.MARKET_SNAPSHOT_FALLBACK_USED
+    assert emitted_events[-1].data["recovered_count"] == 2
+    assert emitted_events[-1].data["consecutive_count"] == 1
+    assert "[market] snapshot_fallback status=degraded" in format_console_event(emitted_events[-1])
+
+    await p_ev.get_snapshots(["A/USDT:USDT"], max_age_ms=5_000, refresh=True)
+    assert len(emitted_events) == 3
+    assert emitted_events[-1].data["consecutive_count"] == 2
+
+    # 3d. Primary recovery emits recovered once and resets consecutive_count
+    bulk_mode["fail"] = False
+    await p_ev.get_snapshots(["A/USDT:USDT", "B/USDT:USDT"], max_age_ms=5_000, refresh=True)
+    assert len(emitted_events) == 4
+    assert emitted_events[-1].status == "recovered"
+    assert emitted_events[-1].level == "info"
+    assert emitted_events[-1].reason_code == ReasonCodes.MARKET_SNAPSHOT_FALLBACK_RECOVERED
+    assert emitted_events[-1].data["consecutive_count"] == 2
+    assert "[market] snapshot_fallback status=recovered" in format_console_event(emitted_events[-1])
+
+    # Second primary success does NOT emit duplicate recovery event
+    await p_ev.get_snapshots(["A/USDT:USDT"], max_age_ms=5_000, refresh=True)
+    assert len(emitted_events) == 4
