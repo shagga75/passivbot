@@ -1716,6 +1716,9 @@ class Passivbot:
             fetch_tickers=getattr(self, "fetch_tickers", None),
             fetch_tickers_for_symbols=getattr(self, "fetch_tickers_for_symbols", None),
             fetch_market_tickers_for_symbols=getattr(self, "fetch_market_tickers_for_symbols", None),
+            fetch_fallback_tickers_for_symbols=getattr(
+                self, "fetch_fallback_tickers_for_symbols", None
+            ),
             ticker_strategy=self._market_snapshot_ticker_strategy(),
         )
         if self.monitor_publisher is not None or self._live_event_pipeline is not None:
@@ -14515,7 +14518,14 @@ class Passivbot:
 
                 async def fetch_one(symbol):
                     try:
-                        return await self._get_orchestrator_market_snapshots([symbol])
+                        options = {}
+                        if market_data._accepts_kwarg(
+                            self._get_orchestrator_market_snapshots, "prefer_symbols"
+                        ):
+                            options["prefer_symbols"] = True
+                        return await self._get_orchestrator_market_snapshots(
+                            [symbol], **options
+                        )
                     except MarketSnapshotUnavailable:
                         return {}
 
@@ -19007,6 +19017,8 @@ class Passivbot:
         max_age_ms: int = 10_000,
         context: str = "live",
         allow_completed_candle_fallback: bool = False,
+        prefer_symbols: bool = False,
+        refresh: bool = False,
     ) -> dict[str, MarketSnapshot]:
         """Return live market snapshots without using in-progress candles.
 
@@ -19020,6 +19032,8 @@ class Passivbot:
             max_age_ms=max_age_ms,
             context=context,
             allow_completed_candle_fallback=allow_completed_candle_fallback,
+            prefer_symbols=prefer_symbols,
+            refresh=refresh,
         )
 
     async def _get_live_last_prices(
@@ -19040,14 +19054,34 @@ class Passivbot:
 
     async def _get_ordinary_market_snapshots(self, symbols, *, refresh=False, record_surface=True):
         split_read = False
+        read_start_ms = int(utc_ms())
+        provider = getattr(self, "market_snapshot_provider", None)
 
         async def read(group):
             nonlocal split_read
-            split_read |= group != symbols
+            is_split = group != symbols
+            split_read |= is_split
+            if is_split and len(group) == 1 and provider is not None:
+                raise_pending = getattr(provider, "raise_pending_failure", None)
+                if callable(raise_pending):
+                    raise_pending()
+                get_cached = getattr(provider, "get_cached", None)
+                if callable(get_cached):
+                    cached = get_cached(
+                        group[0],
+                        now_ms=int(utc_ms()),
+                        max_age_ms=self._live_market_snapshot_fetch_max_age_ms(),
+                    )
+                    if cached is not None and cached.fetched_ms >= read_start_ms:
+                        return {group[0]: cached}
             options = {}
             if refresh:
                 options["refresh"] = True
-            if not record_surface or group != symbols:
+            if is_split and market_data._accepts_kwarg(
+                self._get_orchestrator_market_snapshots, "prefer_symbols"
+            ):
+                options["prefer_symbols"] = True
+            if not record_surface or is_split:
                 options["record_surface"] = False
             return await self._get_orchestrator_market_snapshots(group, **options)
 
@@ -19081,11 +19115,16 @@ class Passivbot:
         return quotes
 
     async def _get_orchestrator_market_snapshots(
-        self, symbols: list[str], *, record_surface: bool = True, refresh: bool = False
+        self,
+        symbols: list[str],
+        *,
+        record_surface: bool = True,
+        refresh: bool = False,
+        prefer_symbols: bool = False,
     ) -> dict[str, MarketSnapshot]:
         """Acquire quotes and publish the cohort when it belongs to planning."""
         snapshots = await market_data.get_orchestrator_market_snapshots(
-            self, symbols, refresh=refresh
+            self, symbols, refresh=refresh, prefer_symbols=prefer_symbols
         )
         if record_surface:
             self._record_market_snapshot_surface(symbols, snapshots)

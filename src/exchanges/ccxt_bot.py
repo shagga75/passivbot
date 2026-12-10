@@ -1268,6 +1268,83 @@ class CCXTBot(Passivbot):
         )
         return result
 
+    async def fetch_fallback_tickers_for_symbols(self, symbols: list[str]) -> dict:
+        """Fetch bounded per-symbol tickers when the bulk endpoint fails."""
+        from ccxt.base.errors import NetworkError, NotSupported
+        from live.market_snapshot import (
+            MarketSnapshotUnavailable,
+            is_owner_directed_backoff,
+            select_dominant_backoff,
+        )
+        from utils import utc_ms
+
+        has_map = getattr(self.cca, "has", None) or {}
+        if has_map.get("fetchTicker") is not True or not callable(
+            getattr(self.cca, "fetch_ticker", None)
+        ):
+            raise NotSupported(f"{self.exchange}: single-symbol fetch_ticker fallback unsupported")
+        ordered = [s for s in dict.fromkeys(symbols or []) if s in self.markets_dict]
+        if not ordered:
+            return {}
+        if len(ordered) > 20:
+            raise MarketSnapshotUnavailable(
+                f"{self.exchange}: refusing single-symbol ticker fan-out for {len(ordered)} symbols"
+            )
+        sem = asyncio.Semaphore(4)
+        backoff_exc: BaseException | None = None
+
+        async def _one(symbol: str):
+            nonlocal backoff_exc
+            if backoff_exc is not None:
+                return symbol, None, None
+            async with sem:
+                if backoff_exc is not None:
+                    return symbol, None, None
+                try:
+                    raw = await self.cca.fetch_ticker(symbol)
+                except BaseException as exc:
+                    if is_owner_directed_backoff(exc):
+                        backoff_exc = exc
+                    raise
+                received_ms = int(utc_ms())
+            return symbol, raw, received_ms
+
+        results = await asyncio.gather(*(_one(sym) for sym in ordered), return_exceptions=True)
+        fetched: dict[str, dict] = {}
+        received_ms_by_sym: dict[str, int] = {}
+        first_transient: Exception | None = None
+        backoffs: list[BaseException] = []
+        structural: BaseException | None = None
+        for sym, res in zip(ordered, results):
+            if isinstance(res, BaseException):
+                if is_owner_directed_backoff(res):
+                    backoffs.append(res)
+                elif not isinstance(res, (NetworkError, OSError)):
+                    if structural is None:
+                        structural = res
+                elif first_transient is None:
+                    first_transient = res
+                continue
+            _, raw, received_ms = res
+            if not isinstance(raw, dict):
+                continue
+            returned_sym = raw.get("symbol")
+            if returned_sym is not None and str(returned_sym) != sym:
+                continue
+            fetched[sym] = raw
+            received_ms_by_sym[sym] = received_ms
+        if structural is not None:
+            raise structural
+        if backoffs:
+            raise select_dominant_backoff(backoffs)
+        if not fetched and first_transient is not None:
+            raise first_transient
+        normalized = self._normalize_tickers(fetched)
+        for sym, ticker in normalized.items():
+            if sym in received_ms_by_sym and isinstance(ticker, dict):
+                ticker["snapshot_received_ms"] = received_ms_by_sym[sym]
+        return normalized
+
     def _normalize_tickers(self, fetched: dict) -> dict:
         """Hook: Transform to {symbol: {bid, ask, last}} format.
 

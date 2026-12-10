@@ -1804,3 +1804,271 @@ async def test_cancellation_after_fetch_completion_retains_undelivered_failure()
     assert raised.value is failure
     assert not provider._pending_failures
     provider.raise_pending_failure()
+
+
+@pytest.mark.asyncio
+async def test_per_symbol_ticker_fallback_ccxt_binance_bitget_and_weex(monkeypatch):
+    """Bulk/batch failures fall back to bounded per-symbol tickers with per-response timestamps and identity checks."""
+    from types import SimpleNamespace
+    from ccxt.base.errors import NetworkError
+    from exchanges.binance import BinanceBot
+    from exchanges.ccxt_bot import CCXTBot
+    from exchanges.weex import WeexBot
+    from live import market_snapshot as ms_mod
+    import utils as utils_mod
+
+    assert WeexBot.fetch_fallback_tickers_for_symbols is None
+
+    sym_a, sym_b = "BTC/USDT:USDT", "ETH/USDT:USDT"
+    markets = {
+        sym_a: {"id": "BTCUSDT", "symbol": sym_a, "active": True},
+        sym_b: {"id": "ETHUSDT", "symbol": sym_b, "active": True},
+    }
+    now_clock = [1_700_000_000_000]
+    monkeypatch.setattr(utils_mod, "utc_ms", lambda: now_clock[0])
+    monkeypatch.setattr(ms_mod, "utc_ms", lambda: now_clock[0])
+    monkeypatch.setattr("exchanges.binance.utc_ms", lambda: now_clock[0])
+
+    async def _bulk_down():
+        raise NetworkError("bulk timeout")
+
+    # 1. CCXT bounded per-symbol fallback succeeds and rejects mismatched returned symbols.
+    async def _ccxt_ok(sym: str):
+        return {"symbol": sym, "bid": 100.0, "ask": 100.2, "last": 100.1}
+
+    c_bot = CCXTBot.__new__(CCXTBot)
+    c_bot.exchange = "gateio"
+    c_bot.markets_dict = markets
+    c_bot.cca = SimpleNamespace(has={"fetchTicker": True}, fetch_ticker=_ccxt_ok)
+    c_provider = MarketSnapshotProvider(
+        exchange_name="gateio",
+        fetch_tickers=_bulk_down,
+        fetch_fallback_tickers_for_symbols=c_bot.fetch_fallback_tickers_for_symbols,
+    )
+    snaps = await c_provider.get_snapshots([sym_a, sym_b], max_age_ms=10_000)
+    assert snaps[sym_a].last == pytest.approx(100.1)
+    assert snaps[sym_b].last == pytest.approx(100.1)
+
+    # Mismatched symbol is ignored.
+    c_bot.cca = SimpleNamespace(
+        has={"fetchTicker": True},
+        fetch_ticker=lambda _s: asyncio.sleep(
+            0, result={"symbol": sym_b, "bid": 200.0, "ask": 200.2, "last": 200.1}
+        ),
+    )
+    assert await c_bot.fetch_fallback_tickers_for_symbols([sym_a]) == {}
+
+    # 2. Per-response receipt timestamp prevents a slow sibling from making an expired quote look fresh.
+    async def _ccxt_skew(sym: str):
+        if sym == sym_b:
+            await asyncio.sleep(0)
+            now_clock[0] += 11_000
+        return {"symbol": sym, "bid": 100.0, "ask": 100.2, "last": 100.1}
+
+    c_bot.cca = SimpleNamespace(has={"fetchTicker": True}, fetch_ticker=_ccxt_skew)
+    skew_provider = MarketSnapshotProvider(
+        exchange_name="gateio",
+        fetch_tickers=None,
+        fetch_fallback_tickers_for_symbols=c_bot.fetch_fallback_tickers_for_symbols,
+    )
+    with pytest.raises(MarketSnapshotUnavailable):
+        await skew_provider.get_snapshots([sym_a, sym_b], max_age_ms=10_000, prefer_symbols=True)
+
+    # 3. Binance bookTicker fallback succeeds and respects per-response timestamps.
+    now_clock[0] = 1_700_000_100_000
+
+    async def _binance_ok(params: dict):
+        return {"symbol": params["symbol"], "bidPrice": "50.0", "askPrice": "50.2"}
+
+    b_bot = BinanceBot.__new__(BinanceBot)
+    b_bot.exchange = "binance"
+    b_bot.markets_dict = markets
+    b_bot.symbol_ids = {sym_a: "BTCUSDT", sym_b: "ETHUSDT"}
+    b_bot.cca = SimpleNamespace(fapipublic_get_ticker_bookticker=_binance_ok)
+    b_provider = MarketSnapshotProvider(
+        exchange_name="binance",
+        fetch_tickers=_bulk_down,
+        fetch_fallback_tickers_for_symbols=b_bot.fetch_fallback_tickers_for_symbols,
+    )
+    b_snaps = await b_provider.get_snapshots([sym_a, sym_b], max_age_ms=10_000)
+    assert b_snaps[sym_a].last == pytest.approx(50.1)
+
+    # 4. Bitget (ticker_strategy="symbols") falls back when symbol-batch times out.
+    fb_calls: list[list[str]] = []
+
+    async def _batch_down(_syms):
+        raise NetworkError("batch timeout")
+
+    async def _single_ok(syms):
+        fb_calls.append(list(syms))
+        return {s: {"bid": 75.0, "ask": 75.2, "last": 75.1} for s in syms}
+
+    bg_provider = MarketSnapshotProvider(
+        exchange_name="bitget",
+        fetch_tickers=None,
+        fetch_tickers_for_symbols=_batch_down,
+        fetch_fallback_tickers_for_symbols=_single_ok,
+        ticker_strategy="symbols",
+    )
+    bg_snaps = await bg_provider.get_snapshots([sym_a], max_age_ms=10_000)
+    assert bg_snaps[sym_a].last == pytest.approx(75.1)
+    assert fb_calls == [[sym_a]]
+
+
+@pytest.mark.asyncio
+async def test_retry_after_gating_dominant_backoff_not_supported_and_refresh_semantics():
+    """Verify dominant Retry-After selection, backoff gating, primary NotSupported preservation, and refresh cutoffs."""
+    from types import SimpleNamespace
+    from ccxt.base.errors import ExchangeNotAvailable, NetworkError, NotSupported
+    from exchanges.binance import BinanceBot
+    from exchanges.ccxt_bot import CCXTBot
+    from live import hsl_live, market_data
+    from live.market_snapshot import MarketSnapshot
+    from passivbot import Passivbot
+
+    def _ra(delay: float) -> ExchangeNotAvailable:
+        e = ExchangeNotAvailable(f"503 retry {delay}s")
+        e.retry_after_seconds = delay
+        return e
+
+    # 1. Active CCXT, Binance, partition_market_quotes, HSL acquire_quotes, and raise_pending_failure
+    #    all propagate the longest Retry-After (45s over 10s).
+    syms = ["A/USDT:USDT", "B/USDT:USDT"]
+    markets = {s: {"id": s.split("/")[0] + "USDT", "symbol": s, "active": True} for s in syms}
+    ids = {s: s.split("/")[0] + "USDT" for s in syms}
+
+    for kind in ("ccxt", "binance", "partition", "hsl"):
+        both = asyncio.Event()
+        started = 0
+
+        async def _call(arg, **_kw):
+            nonlocal started
+            started += 1
+            if started == 2:
+                both.set()
+            await both.wait()
+            key = arg[0] if isinstance(arg, list) else (arg["symbol"] if isinstance(arg, dict) else arg)
+            raise _ra(10.0 if key in (syms[0], "AUSDT") else 45.0)
+
+        if kind == "ccxt":
+            ad = CCXTBot.__new__(CCXTBot)
+            ad.exchange = "gateio"
+            ad.markets_dict = markets
+            ad.cca = SimpleNamespace(has={"fetchTicker": True}, fetch_ticker=_call)
+            with pytest.raises(ExchangeNotAvailable) as exc:
+                await ad.fetch_fallback_tickers_for_symbols(syms)
+        elif kind == "binance":
+            ad = BinanceBot.__new__(BinanceBot)
+            ad.exchange = "binance"
+            ad.markets_dict = markets
+            ad.symbol_ids = ids
+            ad.cca = SimpleNamespace(fapipublic_get_ticker_bookticker=_call)
+            with pytest.raises(ExchangeNotAvailable) as exc:
+                await ad.fetch_fallback_tickers_for_symbols(syms)
+        elif kind == "partition":
+            async def _part_read(group):
+                if len(group) > 1:
+                    raise MarketSnapshotUnavailable("bulk failed")
+                return await _call(group)
+
+            with pytest.raises(ExchangeNotAvailable) as exc:
+                await market_data.partition_market_quotes(syms, _part_read, max_age_ms=10_000)
+        else:
+            owner = hsl_live.Owner.__new__(hsl_live.Owner)
+            owner.bot = SimpleNamespace(_get_orchestrator_market_snapshots=_call)
+            owner.quotes = {}
+            owner._quote_tasks = {}
+            owner._quote_started = {}
+            owner._discard_quote_tasks = set()
+            owner._quote_cursor = 0
+            with pytest.raises(ExchangeNotAvailable) as exc:
+                await owner.acquire_quotes(syms)
+        assert getattr(exc.value, "retry_after_seconds", None) == 45.0
+
+    # Concurrent abandoned Retry-After failures raise dominant typed backoff (not ExceptionGroup).
+    p_pend = MarketSnapshotProvider(exchange_name="gateio", fetch_tickers=None)
+    t1, t2 = asyncio.create_task(asyncio.sleep(0)), asyncio.create_task(asyncio.sleep(0))
+    await asyncio.gather(t1, t2)
+    err_long = _ra(45.0)
+    p_pend._pending_failures[t1] = _ra(10.0)
+    p_pend._pending_failures[t2] = err_long
+    with pytest.raises(ExchangeNotAvailable) as exc_pend:
+        p_pend.raise_pending_failure()
+    assert exc_pend.value is err_long
+
+    # 2. Primary bulk/symbol-batch NotSupported still surfaces after reader cancellation.
+    for strategy in ("bulk", "symbols"):
+        gate = asyncio.Event()
+
+        async def _ns(*_a):
+            await gate.wait()
+            raise NotSupported("disabled")
+
+        p_ns = MarketSnapshotProvider(
+            exchange_name="gateio",
+            fetch_tickers=_ns if strategy == "bulk" else None,
+            fetch_tickers_for_symbols=_ns if strategy == "symbols" else None,
+            ticker_strategy=strategy,
+        )
+        p_ns._cache[syms[0]] = MarketSnapshot(
+            symbol=syms[0], bid=10.0, ask=10.2, last=10.1, fetched_ms=int(utc_ms()), source="fetch_tickers"
+        )
+        task = asyncio.create_task(p_ns.get_snapshots([syms[1]], max_age_ms=10_000))
+        await asyncio.sleep(0)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        gate.set()
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        with pytest.raises(NotSupported):
+            await p_ns.get_snapshots([syms[0]], max_age_ms=10_000)
+
+    # 3. Forced refresh rejects pre-refresh cache for unreturned symbols, keeps Bitunix WS receipts,
+    #    and split forced refresh preserves fresh held quotes from the bulk pass.
+    now_real = int(utc_ms())
+    p_ref = MarketSnapshotProvider(
+        exchange_name="gateio",
+        fetch_tickers=lambda: asyncio.sleep(0, result={syms[0]: {"bid": 10.0, "ask": 10.2, "last": 10.1}}),
+    )
+    p_ref._cache[syms[1]] = MarketSnapshot(
+        symbol=syms[1], bid=20.0, ask=20.2, last=20.1, fetched_ms=now_real - 4_000, source="fetch_tickers"
+    )
+    with pytest.raises(MarketSnapshotUnavailable):
+        await p_ref.get_snapshots(syms, max_age_ms=15_000, refresh=True)
+
+    ws_ts = int(utc_ms()) - 1_500
+    p_bu = MarketSnapshotProvider(
+        exchange_name="bitunix",
+        fetch_tickers=None,
+        fetch_market_tickers_for_symbols=lambda ss, *, max_age_ms: asyncio.sleep(
+            0, result={s: {"bid": 100.0, "ask": 100.2, "last": 100.1, "snapshot_received_ms": ws_ts} for s in ss}
+        ),
+        ticker_strategy="symbols",
+    )
+    bu = await p_bu.get_snapshots(syms, max_age_ms=5_000, refresh=True)
+    assert bu[syms[0]].fetched_ms == ws_ts
+
+    split_p = MarketSnapshotProvider(
+        exchange_name="gateio",
+        fetch_tickers=lambda: asyncio.sleep(0, result={syms[0]: {"bid": 50.0, "ask": 50.2, "last": 50.1}}),
+        fetch_fallback_tickers_for_symbols=lambda _s: (_ for _ in ()).throw(NetworkError("down")),
+    )
+    bot = SimpleNamespace(
+        exchange="gateio",
+        market_snapshot_provider=split_p,
+        positions={syms[0]: {"long": {"size": 1.0}}},
+        open_orders={},
+        _live_market_snapshot_max_age_ms=lambda: 10_000,
+        _live_market_snapshot_fetch_max_age_ms=lambda: 5_000,
+        _log_symbols=lambda ss, limit=12: ",".join(list(ss)[:limit]),
+        _record_market_snapshot_surface=lambda ss, snaps: None,
+        _emit_live_event=lambda *a, **k: None,
+    )
+    bot._get_orchestrator_market_snapshots = (
+        lambda ss, record_surface=True, refresh=False, prefer_symbols=False: market_data.get_orchestrator_market_snapshots(
+            bot, ss, refresh=refresh, prefer_symbols=prefer_symbols
+        )
+    )
+    split_out = await Passivbot._get_ordinary_market_snapshots(bot, syms, refresh=True, record_surface=False)
+    assert syms[0] in split_out and syms[1] not in split_out

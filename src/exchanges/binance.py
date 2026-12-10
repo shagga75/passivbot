@@ -441,6 +441,85 @@ class BinanceBot(CCXTBot):
                 tickers[symbol] = {"bid": bid, "ask": ask, "last": 0.5 * bid + 0.5 * ask}
         return tickers
 
+    async def fetch_fallback_tickers_for_symbols(self, symbols: list[str]) -> dict:
+        """Binance: Bounded per-symbol bookTicker fallback when bulk bookTicker fails."""
+        from ccxt.base.errors import NetworkError
+        from live.market_snapshot import (
+            MarketSnapshotUnavailable,
+            is_owner_directed_backoff,
+            select_dominant_backoff,
+        )
+
+        ordered = [s for s in dict.fromkeys(symbols or []) if s in self.markets_dict]
+        if not ordered:
+            return {}
+        if len(ordered) > 20:
+            raise MarketSnapshotUnavailable(
+                f"binance: refusing single-symbol bookTicker fan-out for {len(ordered)} symbols"
+            )
+        sem = asyncio.Semaphore(4)
+        backoff_exc: BaseException | None = None
+
+        async def _one(symbol: str):
+            nonlocal backoff_exc
+            if backoff_exc is not None:
+                return symbol, None, None, None
+            market_id = self.symbol_ids.get(symbol)
+            if not market_id:
+                return symbol, None, None, None
+            async with sem:
+                if backoff_exc is not None:
+                    return symbol, None, None, None
+                try:
+                    raw = await self.cca.fapipublic_get_ticker_bookticker({"symbol": market_id})
+                except BaseException as exc:
+                    if is_owner_directed_backoff(exc):
+                        backoff_exc = exc
+                    raise
+                received_ms = int(utc_ms())
+            return symbol, market_id, raw, received_ms
+
+        results = await asyncio.gather(*(_one(sym) for sym in ordered), return_exceptions=True)
+        tickers: dict[str, dict] = {}
+        first_transient: Exception | None = None
+        backoffs: list[BaseException] = []
+        structural: BaseException | None = None
+        for res in results:
+            if isinstance(res, BaseException):
+                if is_owner_directed_backoff(res):
+                    backoffs.append(res)
+                elif not isinstance(res, (NetworkError, OSError)):
+                    if structural is None:
+                        structural = res
+                elif first_transient is None:
+                    first_transient = res
+                continue
+            sym, market_id, raw, received_ms = res
+            if isinstance(raw, list):
+                raw = raw[0] if len(raw) == 1 else None
+            if not isinstance(raw, dict) or str(raw.get("symbol") or "") != str(market_id):
+                continue
+            try:
+                bid = float(raw["bidPrice"])
+                ask = float(raw["askPrice"])
+            except (KeyError, TypeError, ValueError, OverflowError):
+                continue
+            if not (math.isfinite(bid) and math.isfinite(ask) and bid > 0 and ask > 0):
+                continue
+            tickers[sym] = {
+                "bid": bid,
+                "ask": ask,
+                "last": 0.5 * bid + 0.5 * ask,
+                "snapshot_received_ms": received_ms,
+            }
+        if structural is not None:
+            raise structural
+        if backoffs:
+            raise select_dominant_backoff(backoffs)
+        if not tickers and first_transient is not None:
+            raise first_transient
+        return tickers
+
     async def fetch_pnls(
         self,
         start_time: int = None,

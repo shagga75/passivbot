@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import logging
 import math
@@ -11,9 +12,24 @@ from typing import Iterable
 from config.access import get_optional_live_value
 from live.diagnostic_safety import bounded_exception_type
 from live.event_bus import EventTypes, ReasonCodes
-from live.market_snapshot import MarketSnapshot, MarketSnapshotUnavailable
+from live.market_snapshot import (
+    MarketSnapshot,
+    MarketSnapshotUnavailable,
+    is_owner_directed_backoff,
+    select_dominant_backoff,
+)
 from ccxt.base.errors import NetworkError
 from utils import utc_ms
+
+
+def _accepts_kwarg(fn, name: str) -> bool:
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return name in params or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+    )
 
 
 def _utc_ms() -> int:
@@ -166,21 +182,44 @@ async def partition_market_quotes(symbols, read, *, max_age_ms, priority_symbols
     # A bulk outage must not fan out into unbounded concurrent connector calls.
     slots = asyncio.Semaphore(8)
     ordered = sorted(symbols, key=lambda symbol: symbol not in priority_symbols)
+    backoff_exc: BaseException | None = None
 
     async def probe(symbol):
+        nonlocal backoff_exc
+        if backoff_exc is not None:
+            return {}
         try:
             async with asyncio.timeout(max_age_ms / 2000), slots:
-                return await read([symbol])
-        except (MarketSnapshotUnavailable, TimeoutError):
+                if backoff_exc is not None:
+                    return {}
+                try:
+                    return await read([symbol])
+                except BaseException as exc:
+                    if is_owner_directed_backoff(exc):
+                        backoff_exc = exc
+                    raise
+        except (MarketSnapshotUnavailable, TimeoutError) as exc:
+            if is_owner_directed_backoff(exc):
+                raise
             return {}
 
     results = await asyncio.gather(*(probe(symbol) for symbol in ordered), return_exceptions=True)
     snapshots = {}
+    backoffs: list[BaseException] = []
+    structural: BaseException | None = None
     for symbol, result in zip(ordered, results):
         if isinstance(result, BaseException):
-            raise result
+            if is_owner_directed_backoff(result):
+                backoffs.append(result)
+            elif structural is None:
+                structural = result
+            continue
         if symbol in result:
             snapshots[symbol] = result[symbol]
+    if structural is not None:
+        raise structural
+    if backoffs:
+        raise select_dominant_backoff(backoffs)
     return snapshots
 
 
@@ -254,9 +293,15 @@ async def filter_fresh_market_snapshot_creations(
             )
 
     async def read(group):
+        options = {}
+        if group != symbols and _accepts_kwarg(
+            bot._get_live_market_snapshots, "prefer_symbols"
+        ):
+            options["prefer_symbols"] = True
         return await bot._get_live_market_snapshots(
             group, max_age_ms=bot._live_market_snapshot_max_age_ms(),
             context="pre_create", allow_completed_candle_fallback=False,
+            **options,
         )
 
     try:
@@ -267,6 +312,8 @@ async def filter_fresh_market_snapshot_creations(
         bot._record_market_snapshot_surface(symbols, snapshots)
         invalid = bot._market_snapshot_signature_invalid(symbols)
     except Exception as exc:
+        if is_owner_directed_backoff(exc):
+            raise
         error_type = bounded_exception_type(exc)
         structured_console_owned = _emit_pre_create_skip_event(
             bot,
@@ -499,6 +546,8 @@ async def get_live_market_snapshots(
     max_age_ms: int = 10_000,
     context: str = "live",
     allow_completed_candle_fallback: bool = False,
+    prefer_symbols: bool = False,
+    refresh: bool = False,
 ) -> dict[str, MarketSnapshot]:
     """Return live market snapshots without using in-progress candles."""
     ordered_symbols = list(dict.fromkeys(str(s) for s in symbols if s))
@@ -507,9 +556,18 @@ async def get_live_market_snapshots(
     provider = getattr(bot, "market_snapshot_provider", None)
     snapshots: dict[str, MarketSnapshot] = {}
     if provider is not None:
+        provider_options = {}
+        if refresh and _accepts_kwarg(
+            getattr(provider, "get_snapshots", None), "refresh"
+        ):
+            provider_options["refresh"] = True
+        if prefer_symbols and _accepts_kwarg(
+            getattr(provider, "get_snapshots", None), "prefer_symbols"
+        ):
+            provider_options["prefer_symbols"] = True
         try:
             snapshots = await provider.get_snapshots(
-                ordered_symbols, max_age_ms=max_age_ms
+                ordered_symbols, max_age_ms=max_age_ms, **provider_options
             )
         except MarketSnapshotUnavailable as exc:
             if str(getattr(bot, "exchange", "") or "").lower() != "hyperliquid":
@@ -556,6 +614,8 @@ async def get_live_market_snapshots(
                 if snap.is_valid():
                     snapshots[sym] = snap
         except (MarketSnapshotUnavailable, NetworkError, OSError) as exc:
+            if is_owner_directed_backoff(exc):
+                raise
             logging.debug(
                 "[market] hyperliquid allMids snapshot failed | "
                 "context=%s symbols=%s error_type=%s action=try_symbol_tickers",
@@ -595,6 +655,8 @@ async def get_live_market_snapshots(
                     if snap.is_valid():
                         snapshots[symbol] = snap
             except (MarketSnapshotUnavailable, NetworkError, OSError) as exc:
+                if is_owner_directed_backoff(exc):
+                    raise
                 logging.debug(
                     "[market] hyperliquid symbol ticker snapshot failed | "
                     "context=%s symbols=%s error_type=%s action=fail_if_incomplete",
@@ -641,7 +703,7 @@ async def get_live_market_snapshots(
 
 
 async def get_orchestrator_market_snapshots(
-    bot, symbols: list[str], *, refresh: bool = False
+    bot, symbols: list[str], *, refresh: bool = False, prefer_symbols: bool = False
 ) -> dict[str, MarketSnapshot]:
     """Acquire current bid/ask/last snapshots without publishing planner state."""
     fetch_ttl_ms = bot._live_market_snapshot_fetch_max_age_ms()
@@ -654,9 +716,13 @@ async def get_orchestrator_market_snapshots(
             fetch_ttl_ms,
         )
         try:
-            refresh_options = {"refresh": True} if refresh else {}
+            provider_options = {"refresh": True} if refresh else {}
+            if prefer_symbols and _accepts_kwarg(
+                getattr(provider, "get_snapshots", None), "prefer_symbols"
+            ):
+                provider_options["prefer_symbols"] = True
             snapshots = await provider.get_snapshots(
-                symbols, max_age_ms=fetch_ttl_ms, **refresh_options
+                symbols, max_age_ms=fetch_ttl_ms, **provider_options
             )
         except MarketSnapshotUnavailable as exc:
             if str(getattr(bot, "exchange", "") or "").lower() != "hyperliquid":
@@ -687,11 +753,17 @@ async def get_orchestrator_market_snapshots(
         )
         if str(getattr(bot, "exchange", "") or "").lower() == "hyperliquid":
             try:
+                hl_options = {}
+                if refresh and _accepts_kwarg(
+                    getattr(bot, "_get_live_market_snapshots", None), "refresh"
+                ):
+                    hl_options["refresh"] = True
                 snapshots = await bot._get_live_market_snapshots(
                     symbols,
                     max_age_ms=fetch_ttl_ms,
                     context="orchestrator",
                     allow_completed_candle_fallback=False,
+                    **hl_options,
                 )
                 sources = Counter(snap.source for snap in snapshots.values())
                 logging.debug(

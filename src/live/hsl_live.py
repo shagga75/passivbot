@@ -1931,12 +1931,15 @@ class Owner:
         import asyncio
         from time import monotonic
         from ccxt.base.errors import NetworkError
+        from live.market_snapshot import is_owner_directed_backoff, select_dominant_backoff
 
         # Reuse slots occupied by cancellation-resistant requests. No delayed
         # symbol can grow an unbounded queue or suspend independent protection.
         quotes = {}
 
         def collect():
+            backoffs = []
+            structural = None
             for symbol, task in list(self._quote_tasks.items()):
                 if not task.done():
                     continue
@@ -1948,12 +1951,24 @@ class Owner:
                     continue
                 try:
                     result = task.result()
-                except (NetworkError, MarketSnapshotUnavailable):
+                except (NetworkError, MarketSnapshotUnavailable) as exc:
+                    if is_owner_directed_backoff(exc):
+                        backoffs.append(exc)
                     # A transient refresh failure does not invalidate a prior
                     # observation or change its fetch time.
                     continue
+                except BaseException as exc:
+                    if is_owner_directed_backoff(exc):
+                        backoffs.append(exc)
+                    elif structural is None:
+                        structural = exc
+                    continue
                 if not discarded:
                     quotes.update(result)
+            if structural is not None:
+                raise structural
+            if backoffs:
+                raise select_dominant_backoff(backoffs)
 
         collect()
         ordered = sorted(symbols)
