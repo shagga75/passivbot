@@ -2698,3 +2698,177 @@ async def test_r14_embargo_preserved_on_primary_success_shared_event_once_crosse
     with pytest.raises(MarketSnapshotUnavailable):
         await p_bybit.get_snapshots(["BTC/USDT:USDT"], max_age_ms=5_000)
     assert native_events == []
+
+
+@pytest.mark.asyncio
+async def test_r15_native_market_id_primary_backoff_embargo_and_symbol_scoped_recovery():
+    """Verify native market ID validation with real CCXT Bybit parse_ticker, primary 429 stopping queued fallback, and symbol-scoped recovery."""
+    import ccxt
+    from ccxt.base.errors import NetworkError, RateLimitExceeded
+    from exchanges.ccxt_bot import CCXTBot
+    from live.event_bus import EventTypes, LiveEvent, LiveEventPipeline, ReasonCodes
+
+    def _rl(delay: float) -> RateLimitExceeded:
+        err = RateLimitExceeded(f"rl-{delay}")
+        err.retry_after_seconds = delay
+        return err
+
+    # 1. Native market ID check via real CCXT Bybit parse_ticker:
+    #    reject wrong known ID, wrong unknown ID, and missing ID; accept matching ID.
+    ccxt_bybit = ccxt.bybit({"enableRateLimit": False})
+    btc_market = {
+        "id": "BTCUSDT",
+        "symbol": "BTC/USDT:USDT",
+        "base": "BTC",
+        "quote": "USDT",
+        "settle": "USDT",
+        "linear": True,
+        "swap": True,
+        "contract": True,
+        "active": True,
+    }
+    eth_market = {
+        "id": "ETHUSDT",
+        "symbol": "ETH/USDT:USDT",
+        "base": "ETH",
+        "quote": "USDT",
+        "settle": "USDT",
+        "linear": True,
+        "swap": True,
+        "contract": True,
+        "active": True,
+    }
+    ccxt_bybit.markets = {"BTC/USDT:USDT": btc_market, "ETH/USDT:USDT": eth_market}
+    ccxt_bybit.markets_by_id = {"BTCUSDT": [btc_market], "ETHUSDT": [eth_market]}
+
+    raw_rows = [
+        {"symbol": "ETHUSDT", "bid1Price": "100.0", "ask1Price": "101.0", "lastPrice": "100.5"},
+        {"symbol": "UNKNOWNUSDT", "bid1Price": "100.0", "ask1Price": "101.0", "lastPrice": "100.5"},
+        {"bid1Price": "100.0", "ask1Price": "101.0", "lastPrice": "100.5"},
+        {"symbol": "BTCUSDT", "bid1Price": "100.0", "ask1Price": "101.0", "lastPrice": "100.5"},
+    ]
+    row_idx = {"i": 0}
+
+    async def _bybit_fetch_ticker(sym):
+        row = raw_rows[row_idx["i"]]
+        row_idx["i"] += 1
+        return ccxt_bybit.parse_ticker(row, btc_market)
+
+    ccxt_bybit.fetch_ticker = _bybit_fetch_ticker
+    bot_id = CCXTBot.__new__(CCXTBot)
+    bot_id.exchange = "bybit"
+    bot_id.markets_dict = {"BTC/USDT:USDT": btc_market, "ETH/USDT:USDT": eth_market}
+    bot_id.cca = ccxt_bybit
+
+    # Wrong known, wrong unknown, and missing ID must all be rejected
+    for _ in range(3):
+        out = await bot_id.fetch_fallback_tickers_for_symbols(["BTC/USDT:USDT"])
+        assert out == {}
+    # Matching ID accepted
+    out = await bot_id.fetch_fallback_tickers_for_symbols(["BTC/USDT:USDT"])
+    assert "BTC/USDT:USDT" in out and out["BTC/USDT:USDT"]["last"] == 100.5
+
+    # 2. Primary bulk 429 Retry-After: 45 stops queued fallback requests immediately
+    fb_started = asyncio.Event()
+    fb_release = asyncio.Event()
+    bulk_calls = 0
+    fb_calls = []
+
+    async def _primary_bulk():
+        nonlocal bulk_calls
+        bulk_calls += 1
+        if bulk_calls == 1:
+            raise NetworkError("bulk transient")
+        raise _rl(45.0)
+
+    async def _queued_fb(ss, *, request_gate=None):
+        from live.market_snapshot import FallbackRequestGate
+
+        gate = request_gate or FallbackRequestGate(max_concurrency=1)
+
+        async def _one(sym):
+            if gate.active_backoff() is not None:
+                return sym, None
+            async def _req():
+                fb_calls.append(sym)
+                if len(fb_calls) == 1:
+                    fb_started.set()
+                    await fb_release.wait()
+                return {"bid": 10.0, "ask": 10.2, "last": 10.1}
+            return sym, await gate.run(_req)
+
+        res = await asyncio.gather(*(_one(s) for s in ss), return_exceptions=True)
+        out_map = {}
+        for item in res:
+            if isinstance(item, BaseException):
+                raise item
+            sym, val = item
+            if val is not None:
+                out_map[sym] = val
+        return out_map
+
+    p_pri = MarketSnapshotProvider(
+        exchange_name="binance",
+        fetch_tickers=_primary_bulk,
+        fetch_fallback_tickers_for_symbols=_queued_fb,
+    )
+    t_fb = asyncio.create_task(
+        p_pri.get_snapshots([f"S{i}/USDT:USDT" for i in range(4)], max_age_ms=5_000)
+    )
+    await fb_started.wait()
+    with pytest.raises(RateLimitExceeded) as exc_pri:
+        await p_pri.get_snapshots(["Z/USDT:USDT"], max_age_ms=5_000)
+    assert getattr(exc_pri.value, "retry_after_seconds", None) == 45.0
+    fb_release.set()
+    with pytest.raises(RateLimitExceeded) as exc_fb:
+        await t_fb
+    assert getattr(exc_fb.value, "retry_after_seconds", None) == 45.0
+    assert fb_calls == ["S0/USDT:USDT"]
+
+    # 3. Partial primary success (A from bulk, B still needing fallback) preserves streak and avoids console flapping
+    seen = []
+    b_mode = {"bulk_has_b": False}
+
+    async def _bulk_ab():
+        rows = {"A/USDT:USDT": {"bid": 10.0, "ask": 10.2, "last": 10.1}}
+        if b_mode["bulk_has_b"]:
+            rows["B/USDT:USDT"] = {"bid": 20.0, "ask": 20.2, "last": 20.1}
+        return rows
+
+    p_ab = MarketSnapshotProvider(
+        exchange_name="bitget",
+        fetch_tickers=_bulk_ab,
+        fetch_tickers_for_symbols=lambda _s: (_ for _ in ()).throw(NetworkError("batch down")),
+        fetch_fallback_tickers_for_symbols=lambda ss: asyncio.sleep(
+            0, result={s: {"bid": 20.0, "ask": 20.2, "last": 20.1} for s in ss}
+        ),
+        fallback_observer=lambda payload: seen.append(payload),
+    )
+    for expected_streak in (1, 2, 3):
+        got = await p_ab.get_snapshots(["A/USDT:USDT", "B/USDT:USDT"], max_age_ms=5_000, refresh=True)
+        assert got["A/USDT:USDT"].last == 10.1 and got["B/USDT:USDT"].last == 20.1
+        assert [e["status"] for e in seen] == ["degraded"] * expected_streak
+        assert seen[-1]["consecutive_count"] == expected_streak
+
+    # Verify console throttle projects only the first degraded event during the 3-read streak
+    pipe = LiveEventPipeline(start=False)
+    route = pipe.routes[EventTypes.MARKET_SNAPSHOT_FALLBACK]
+    base_ts = 1_700_000_000_000
+    projected = []
+    for idx, payload in enumerate(seen):
+        ev = LiveEvent(
+            event_type=EventTypes.MARKET_SNAPSHOT_FALLBACK,
+            level="warning",
+            status=payload["status"],
+            reason_code=ReasonCodes.MARKET_SNAPSHOT_FALLBACK_USED,
+            ts_ms=base_ts + idx * 1_000,
+            data=payload,
+        )
+        projected.append(pipe._should_emit_throttled_sink("console", ev, route))
+    assert projected == [True, False, False]
+
+    # Once primary returns B validly, recovery emits once with prior streak 3
+    b_mode["bulk_has_b"] = True
+    await p_ab.get_snapshots(["A/USDT:USDT", "B/USDT:USDT"], max_age_ms=5_000, refresh=True)
+    assert [e["status"] for e in seen] == ["degraded", "degraded", "degraded", "recovered"]
+    assert seen[-1]["consecutive_count"] == 3

@@ -1268,6 +1268,32 @@ class CCXTBot(Passivbot):
         )
         return result
 
+    def _fallback_ticker_matches_symbol(self, symbol: str, raw: dict) -> bool:
+        returned_sym = raw.get("symbol")
+        if not isinstance(returned_sym, str) or returned_sym != symbol:
+            return False
+        info = raw.get("info")
+        is_ccxt_client = hasattr(self.cca, "parse_ticker") or isinstance(
+            getattr(self.cca, "markets", None), dict
+        )
+        if not isinstance(info, dict):
+            return not is_ccxt_client
+        if self.exchange == "fake" and info.get("source") == "fake":
+            return True
+        market = self.markets_dict.get(symbol)
+        expected_id = (
+            market.get("id")
+            if isinstance(market, dict)
+            else None
+        ) or getattr(self, "symbol_ids", {}).get(symbol)
+        if not isinstance(expected_id, str) or not expected_id:
+            return False
+        for key in ("symbol", "contract", "instId", "currency_pair", "symbolName"):
+            raw_id = info.get(key)
+            if isinstance(raw_id, str) and raw_id:
+                return raw_id == expected_id
+        return False
+
     async def fetch_fallback_tickers_for_symbols(
         self, symbols: list[str], *, request_gate=None
     ) -> dict:
@@ -1322,8 +1348,7 @@ class CCXTBot(Passivbot):
             _, raw, received_ms = res
             if not isinstance(raw, dict):
                 continue
-            returned_sym = raw.get("symbol")
-            if returned_sym is not None and str(returned_sym) != sym:
+            if not self._fallback_ticker_matches_symbol(sym, raw):
                 continue
             if type(self)._normalize_tickers is CCXTBot._normalize_tickers:
                 try:
