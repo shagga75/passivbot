@@ -1951,20 +1951,28 @@ async def test_retry_after_gating_dominant_backoff_not_supported_and_refresh_sem
             raise _ra(10.0 if key in (syms[0], "AUSDT") else 45.0)
 
         if kind == "ccxt":
+            from live.market_snapshot import FallbackRequestGate
+
             ad = CCXTBot.__new__(CCXTBot)
             ad.exchange = "gateio"
             ad.markets_dict = markets
             ad.cca = SimpleNamespace(has={"fetchTicker": True}, fetch_ticker=_call)
             with pytest.raises(ExchangeNotAvailable) as exc:
-                await ad.fetch_fallback_tickers_for_symbols(syms)
+                await ad.fetch_fallback_tickers_for_symbols(
+                    syms, request_gate=FallbackRequestGate(max_concurrency=2)
+                )
         elif kind == "binance":
+            from live.market_snapshot import FallbackRequestGate
+
             ad = BinanceBot.__new__(BinanceBot)
             ad.exchange = "binance"
             ad.markets_dict = markets
             ad.symbol_ids = ids
             ad.cca = SimpleNamespace(fapipublic_get_ticker_bookticker=_call)
             with pytest.raises(ExchangeNotAvailable) as exc:
-                await ad.fetch_fallback_tickers_for_symbols(syms)
+                await ad.fetch_fallback_tickers_for_symbols(
+                    syms, request_gate=FallbackRequestGate(max_concurrency=2)
+                )
         elif kind == "partition":
             async def _part_read(group):
                 if len(group) > 1:
@@ -2136,13 +2144,13 @@ async def test_r12_protective_budget_prefer_fallback_same_ms_refresh_and_missing
     assert fb24_calls == []
     assert bulk24_calls == 2
 
-    # 1b. <=20 symbols in protective split: bounded concurrency <=4, stops after backoff, propagates dominant 45s
+    # 1b. <=20 symbols in protective split: serialized wire fallback stops immediately on first backoff,
+    #     and concurrent in-flight split backoffs propagate the dominant 45s delay.
     syms8 = [f"P{i}/USDT:USDT" for i in range(8)]
     in_flight = 0
     max_in_flight = 0
     fb8_calls = []
     bulk8_calls = 0
-    gate = asyncio.Event()
 
     async def bulk8():
         nonlocal bulk8_calls
@@ -2158,16 +2166,8 @@ async def test_r12_protective_budget_prefer_fallback_same_ms_refresh_and_missing
         in_flight += 1
         max_in_flight = max(max_in_flight, in_flight)
         try:
-            if sym == syms8[1]:
-                await asyncio.sleep(0.01)
-                gate.set()
-                raise _rl(10.0)
-            if sym == syms8[2]:
-                await gate.wait()
-                await asyncio.sleep(0.01)
-                raise _rl(45.0)
-            await asyncio.sleep(0.02)
-            return {sym: {"bid": 10.0, "ask": 10.2, "last": 10.1}}
+            await asyncio.sleep(0.01)
+            raise _rl(45.0)
         finally:
             in_flight -= 1
 
@@ -2202,9 +2202,43 @@ async def test_r12_protective_budget_prefer_fallback_same_ms_refresh_and_missing
             bot8,
             target_psides_by_symbol={s: {"long"} for s in syms8},
         )
-    assert max_in_flight <= 4
-    assert len(fb8_calls) <= 4
+    assert max_in_flight == 1
+    assert len(fb8_calls) == 1
     assert getattr(exc8.value, "retry_after_seconds", None) == 45.0
+
+    # Dominant backoff selection across concurrent in-flight protective split tasks
+    gate_dom = asyncio.Event()
+
+    async def dom_orch(ss, record_surface=True, refresh=False, prefer_symbols=False, allow_symbol_fallback=True):
+        if len(ss) > 1:
+            raise MarketSnapshotUnavailable("cohort fail")
+        if ss[0] == syms8[0]:
+            await asyncio.sleep(0.01)
+            gate_dom.set()
+            raise _rl(10.0)
+        if ss[0] == syms8[1]:
+            await gate_dom.wait()
+            await asyncio.sleep(0.01)
+            raise _rl(45.0)
+        await asyncio.sleep(0.02)
+        return {}
+
+    bot_dom = SimpleNamespace(
+        exchange="binance",
+        positions={s: {"long": {"size": 1.0}} for s in syms8[:4]},
+        _live_market_snapshot_max_age_ms=lambda: 10_000,
+        _live_market_snapshot_fetch_max_age_ms=lambda: 5_000,
+        _log_symbols=lambda ss, limit=12: ",".join(list(ss)[:limit]),
+        _hsl_protective_unavailable_symbols=set(),
+        _record_market_snapshot_surface=lambda ss, snaps: None,
+        _get_orchestrator_market_snapshots=dom_orch,
+    )
+    with pytest.raises(RateLimitExceeded) as exc_dom:
+        await Passivbot.calc_protective_panic_ideal_orders_orchestrator(
+            bot_dom,
+            target_psides_by_symbol={s: {"long"} for s in syms8[:4]},
+        )
+    assert getattr(exc_dom.value, "retry_after_seconds", None) == 45.0
 
     # 1c. 8-slot HSL quote owner stops starting fallback requests after first rate limit
     hsl_fb_calls = []
@@ -2511,3 +2545,156 @@ async def test_r13_shared_wire_gate_lighter_opt_out_and_structured_fallback_even
     # Second primary success does NOT emit duplicate recovery event
     await p_ev.get_snapshots(["A/USDT:USDT"], max_age_ms=5_000, refresh=True)
     assert len(emitted_events) == 4
+
+
+@pytest.mark.asyncio
+async def test_r14_embargo_preserved_on_primary_success_shared_event_once_crossed_quote_and_native_last():
+    """Verify primary success preserves active backoff embargo, crossed quote skips recovery, shared fallback counts once, and generic fallback rejects missing native last."""
+    from types import SimpleNamespace
+    from ccxt.base.errors import NetworkError, RateLimitExceeded
+    from exchanges.ccxt_bot import CCXTBot
+    from live.event_bus import EventTypes, LiveEvent, LiveEventPipeline, ReasonCodes
+
+    def _rl(delay: float) -> RateLimitExceeded:
+        err = RateLimitExceeded(f"rl-{delay}")
+        err.retry_after_seconds = delay
+        return err
+
+    # 1. Primary bulk success during an active 45s embargo must NOT clear the embargo
+    bulk_ok = {"ok": False}
+    fb_wire_calls = 0
+
+    async def _bulk_emb():
+        if not bulk_ok["ok"]:
+            raise NetworkError("bulk down")
+        return {"A/USDT:USDT": {"bid": 10.0, "ask": 10.2, "last": 10.1}}
+
+    async def _fb_emb(ss):
+        nonlocal fb_wire_calls
+        fb_wire_calls += 1
+        raise _rl(45.0)
+
+    p_emb = MarketSnapshotProvider(
+        exchange_name="bybit",
+        fetch_tickers=_bulk_emb,
+        fetch_fallback_tickers_for_symbols=_fb_emb,
+    )
+    with pytest.raises(RateLimitExceeded):
+        await p_emb.get_snapshots(["A/USDT:USDT"], max_age_ms=5_000)
+    assert fb_wire_calls == 1
+    # Unrelated primary bulk succeeds during embargo
+    bulk_ok["ok"] = True
+    got_ok = await p_emb.get_snapshots(["A/USDT:USDT"], max_age_ms=5_000, refresh=True)
+    assert got_ok["A/USDT:USDT"].last == 10.1
+    # Next bulk fails while 45s embargo is still active -> 0 new fallback wire calls!
+    bulk_ok["ok"] = False
+    with pytest.raises(RateLimitExceeded) as exc_emb:
+        await p_emb.get_snapshots(["B/USDT:USDT"], max_age_ms=5_000, refresh=True)
+    assert fb_wire_calls == 1
+    assert getattr(exc_emb.value, "retry_after_seconds", None) == 45.0
+
+    # 2. Shared fallback awaited by 3 concurrent readers emits ONCE (consecutive=1),
+    #    and crossed primary quote (bid > ask) does NOT emit a recovery event.
+    events_seen = []
+    batch_mode = {"state": "fail"}
+
+    async def _batch_fn(ss):
+        if batch_mode["state"] == "fail":
+            raise NetworkError("batch down")
+        if batch_mode["state"] == "crossed":
+            return {"A/USDT:USDT": {"bid": 102.0, "ask": 100.0, "last": 101.0}}
+        return {"A/USDT:USDT": {"bid": 100.0, "ask": 102.0, "last": 101.0}}
+
+    async def _slow_fb(ss):
+        await asyncio.sleep(0.02)
+        return {s: {"bid": 100.0, "ask": 102.0, "last": 101.0} for s in ss}
+
+    p_shared = MarketSnapshotProvider(
+        exchange_name="bitget",
+        fetch_tickers=None,
+        fetch_tickers_for_symbols=_batch_fn,
+        fetch_fallback_tickers_for_symbols=_slow_fb,
+        ticker_strategy="symbols",
+        fallback_observer=lambda payload: events_seen.append(payload),
+    )
+    r1, r2, r3 = await asyncio.gather(
+        p_shared.get_snapshots(["A/USDT:USDT"], max_age_ms=5_000, refresh=True),
+        p_shared.get_snapshots(["A/USDT:USDT"], max_age_ms=5_000, refresh=True),
+        p_shared.get_snapshots(["A/USDT:USDT"], max_age_ms=5_000, refresh=True),
+    )
+    assert r1["A/USDT:USDT"].last == r2["A/USDT:USDT"].last == r3["A/USDT:USDT"].last == 101.0
+    assert len(events_seen) == 1
+    assert events_seen[0]["status"] == "degraded"
+    assert events_seen[0]["consecutive_count"] == 1
+
+    # Crossed quote on primary fails closed and must NOT emit recovery
+    batch_mode["state"] = "crossed"
+    with pytest.raises(MarketSnapshotUnavailable):
+        await p_shared.get_snapshots(["A/USDT:USDT"], max_age_ms=5_000, refresh=True)
+    assert len(events_seen) == 1
+
+    # Valid primary quote emits recovery once
+    batch_mode["state"] = "valid"
+    await p_shared.get_snapshots(["A/USDT:USDT"], max_age_ms=5_000, refresh=True)
+    assert len(events_seen) == 2
+    assert events_seen[1]["status"] == "recovered"
+
+    # 3. Console throttle suppresses unchanged repeated degraded events within 60s
+    #    while projecting status transitions (recovered) immediately.
+    console_seen = []
+
+    class _Sink:
+        def write(self, event):
+            console_seen.append(event)
+
+    pipe = LiveEventPipeline(console_sink=_Sink(), start=False)
+    base_ts = 1_700_000_000_000
+    ev1 = LiveEvent(
+        event_type=EventTypes.MARKET_SNAPSHOT_FALLBACK,
+        level="warning",
+        status="degraded",
+        reason_code=ReasonCodes.MARKET_SNAPSHOT_FALLBACK_USED,
+        ts_ms=base_ts,
+        data={"primary_source": "fetch_tickers", "consecutive_count": 1},
+    )
+    ev2 = LiveEvent(
+        event_type=EventTypes.MARKET_SNAPSHOT_FALLBACK,
+        level="warning",
+        status="degraded",
+        reason_code=ReasonCodes.MARKET_SNAPSHOT_FALLBACK_USED,
+        ts_ms=base_ts + 5_000,
+        data={"primary_source": "fetch_tickers", "consecutive_count": 2},
+    )
+    ev3 = LiveEvent(
+        event_type=EventTypes.MARKET_SNAPSHOT_FALLBACK,
+        level="info",
+        status="recovered",
+        reason_code=ReasonCodes.MARKET_SNAPSHOT_FALLBACK_RECOVERED,
+        ts_ms=base_ts + 10_000,
+        data={"primary_source": "fetch_tickers", "consecutive_count": 2},
+    )
+    route = pipe.routes[EventTypes.MARKET_SNAPSHOT_FALLBACK]
+    assert pipe._should_emit_throttled_sink("console", ev1, route) is True
+    assert pipe._should_emit_throttled_sink("console", ev2, route) is False
+    assert pipe._should_emit_throttled_sink("console", ev3, route) is True
+
+    # 4. Generic CCXT fallback (e.g. Bybit) rejects missing native last trade (never substitutes bid)
+    bybit_bot = CCXTBot.__new__(CCXTBot)
+    bybit_bot.exchange = "bybit"
+    bybit_bot.markets_dict = {"BTC/USDT:USDT": {"id": "BTCUSDT"}}
+    bybit_bot.cca = SimpleNamespace(
+        has={"fetchTicker": True},
+        fetch_ticker=lambda sym: asyncio.sleep(
+            0, result={"symbol": sym, "bid": 100.0, "ask": 102.0, "last": None}
+        ),
+    )
+    native_events = []
+    p_bybit = MarketSnapshotProvider(
+        exchange_name="bybit",
+        fetch_tickers=lambda: (_ for _ in ()).throw(NetworkError("bulk down")),
+        fetch_fallback_tickers_for_symbols=bybit_bot.fetch_fallback_tickers_for_symbols,
+        fallback_observer=lambda payload: native_events.append(payload),
+    )
+    with pytest.raises(MarketSnapshotUnavailable):
+        await p_bybit.get_snapshots(["BTC/USDT:USDT"], max_age_ms=5_000)
+    assert native_events == []

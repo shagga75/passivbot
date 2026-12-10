@@ -436,7 +436,7 @@ class BinanceBot(CCXTBot):
             if symbol in self.markets_dict:
                 bid = float(elm["bidPrice"])
                 ask = float(elm["askPrice"])
-                if not (math.isfinite(bid) and math.isfinite(ask) and bid > 0 and ask > 0):
+                if not (math.isfinite(bid) and math.isfinite(ask) and bid > 0 and ask > 0 and bid <= ask):
                     continue
                 tickers[symbol] = {"bid": bid, "ask": ask, "last": 0.5 * bid + 0.5 * ask}
         return tickers
@@ -460,7 +460,7 @@ class BinanceBot(CCXTBot):
             raise MarketSnapshotUnavailable(
                 f"binance: refusing single-symbol bookTicker fan-out for {len(ordered)} symbols"
             )
-        gate = request_gate or FallbackRequestGate(max_concurrency=4)
+        gate = request_gate or FallbackRequestGate(max_concurrency=1)
 
         async def _one(symbol: str):
             active = gate.active_backoff()
@@ -500,7 +500,7 @@ class BinanceBot(CCXTBot):
                 ask = float(raw["askPrice"])
             except (KeyError, TypeError, ValueError, OverflowError):
                 continue
-            if not (math.isfinite(bid) and math.isfinite(ask) and bid > 0 and ask > 0):
+            if not (math.isfinite(bid) and math.isfinite(ask) and bid > 0 and ask > 0 and bid <= ask):
                 continue
             tickers[sym] = {
                 "bid": bid,

@@ -1404,7 +1404,9 @@ DEFAULT_ROUTES: dict[str, EventRoute] = {
     EventTypes.HEALTH_SUMMARY: EventRoute(console=True, text=True),
     EventTypes.RESOURCE_MEMORY_SNAPSHOT: EventRoute(console=True, text=True),
     EventTypes.MARKET_SNAPSHOT_DIAGNOSTIC_SKIPPED: EventRoute(console=True, text=True),
-    EventTypes.MARKET_SNAPSHOT_FALLBACK: EventRoute(console=True, text=True),
+    EventTypes.MARKET_SNAPSHOT_FALLBACK: EventRoute(
+        console=True, text=True, throttle_interval_ms=60_000
+    ),
     EventTypes.CYCLE_STARTED: EventRoute(
         console=True, text=True, throttle_interval_ms=60_000
     ),
@@ -5308,6 +5310,13 @@ class LiveEventPipeline:
                         int(cand.get("count") or 0),
                         tuple(str(s) for s in (cand.get("sample") or ())[:12]),
                     )
+        elif event.event_type == EventTypes.MARKET_SNAPSHOT_FALLBACK:
+            key = (str(sink_name), event.event_type)
+            ema_change_sig = (
+                str(event.status or ""),
+                str(event.reason_code or ""),
+                str(event.data.get("primary_source") or ""),
+            )
         else:
             key = (str(sink_name), event.event_type)
         now_ms = int(event.ts_ms)

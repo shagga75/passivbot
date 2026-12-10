@@ -1293,7 +1293,7 @@ class CCXTBot(Passivbot):
             raise MarketSnapshotUnavailable(
                 f"{self.exchange}: refusing single-symbol ticker fan-out for {len(ordered)} symbols"
             )
-        gate = request_gate or FallbackRequestGate(max_concurrency=4)
+        gate = request_gate or FallbackRequestGate(max_concurrency=1)
 
         async def _one(symbol: str):
             active = gate.active_backoff()
@@ -1325,6 +1325,23 @@ class CCXTBot(Passivbot):
             returned_sym = raw.get("symbol")
             if returned_sym is not None and str(returned_sym) != sym:
                 continue
+            if type(self)._normalize_tickers is CCXTBot._normalize_tickers:
+                try:
+                    raw_bid = float(raw.get("bid"))
+                    raw_ask = float(raw.get("ask"))
+                    raw_last = float(raw.get("last"))
+                except (TypeError, ValueError, OverflowError):
+                    continue
+                if not (
+                    math.isfinite(raw_bid)
+                    and math.isfinite(raw_ask)
+                    and math.isfinite(raw_last)
+                    and raw_bid > 0
+                    and raw_ask > 0
+                    and raw_last > 0
+                    and raw_bid <= raw_ask
+                ):
+                    continue
             fetched[sym] = raw
             received_ms_by_sym[sym] = received_ms
         if structural is not None:
