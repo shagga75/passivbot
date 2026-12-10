@@ -61,6 +61,18 @@ def select_dominant_backoff(backoffs: Iterable[BaseException]) -> BaseException:
     )
 
 
+def quote_backoff_deadline_monotonic(exc: BaseException) -> Optional[float]:
+    """Return the anchored monotonic deadline stamped on a quote backoff response, if any."""
+    deadline = getattr(exc, "_quote_backoff_deadline_monotonic", None)
+    if (
+        isinstance(deadline, (int, float))
+        and not isinstance(deadline, bool)
+        and math.isfinite(float(deadline))
+    ):
+        return float(deadline)
+    return None
+
+
 _active_fallback_gate: contextvars.ContextVar[Optional["FallbackRequestGate"]] = (
     contextvars.ContextVar("market_snapshot_fallback_gate", default=None)
 )
@@ -115,8 +127,16 @@ class FallbackRequestGate:
         if exc in self._recorded_backoffs:
             return
         self._recorded_backoffs.add(exc)
-        delay = max(1.0, _backoff_retry_after_seconds(exc))
-        until = time.monotonic() + delay
+        existing_deadline = quote_backoff_deadline_monotonic(exc)
+        if existing_deadline is not None:
+            until = existing_deadline
+        else:
+            delay = max(1.0, _backoff_retry_after_seconds(exc))
+            until = time.monotonic() + delay
+            try:
+                setattr(exc, "_quote_backoff_deadline_monotonic", until)
+            except Exception:
+                pass
         prev = self.active_backoff()
         if prev is not None and self._backoff_state is not None:
             prev_until, _ = self._backoff_state

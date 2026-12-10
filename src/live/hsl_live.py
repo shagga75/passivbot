@@ -993,13 +993,46 @@ class CurrentIoRetry:
     category: str | None = None
     retry_at: float = 0.0
     next_outage_log_at: float = 0.0
+    handled_backoffs: weakref.WeakSet = field(
+        default_factory=weakref.WeakSet, repr=False, compare=False
+    )
 
-    def record_failure(self, *, now, category, error_type, retry_after, execution_delay):
+    def is_handled_or_expired_backoff(self, exc: BaseException, *, now: float) -> bool:
+        from live.market_snapshot import quote_backoff_deadline_monotonic
+
+        if exc in self.handled_backoffs:
+            return True
+        deadline = quote_backoff_deadline_monotonic(exc)
+        return deadline is not None and now >= deadline
+
+    def effective_retry_after(
+        self, exc: BaseException, *, now: float, retry_after: float
+    ) -> float:
+        from live.market_snapshot import quote_backoff_deadline_monotonic
+
+        deadline = quote_backoff_deadline_monotonic(exc)
+        if deadline is not None:
+            return max(0.0, deadline - now)
+        return retry_after
+
+    def record_failure(
+        self, *, now, category, error_type, retry_after, execution_delay, source_exc=None
+    ):
+        if source_exc is not None:
+            if self.is_handled_or_expired_backoff(source_exc, now=now):
+                return False
+            retry_after = self.effective_retry_after(
+                source_exc, now=now, retry_after=retry_after
+            )
+            try:
+                self.handled_backoffs.add(source_exc)
+            except TypeError:
+                pass
         self.failures += 1
         base = 10.0 if category == "exchange_backpressure" else 2.0
         delay = min(60.0, base * 2 ** min(self.failures - 1, 5) * uniform(1.0, 1.25))
         delay = max(delay, retry_after, execution_delay)
-        self.retry_at = now + delay
+        self.retry_at = max(self.retry_at, now + delay)
         if self.failures == 10 or (self.failures > 1 and now >= self.next_outage_log_at):
             logging.error(
                 "[risk] current I/O outage persists | failures=%d error_type=%s retry_seconds=%.4g",
@@ -1013,6 +1046,7 @@ class CurrentIoRetry:
         if self.failures in (1, 10) or now >= self.next_outage_log_at:
             self.next_outage_log_at = now + 900.0
         self.category = category
+        return True
 
     def recover(self):
         if self.failures:
@@ -1968,7 +2002,17 @@ class Owner:
             if structural is not None:
                 raise structural
             if backoffs:
-                raise select_dominant_backoff(backoffs)
+                retry_state = getattr(self, "_current_io_retry", None)
+                clock = getattr(self, "_schedule_clock", monotonic)
+                if retry_state is not None:
+                    now_mono = clock()
+                    backoffs = [
+                        exc
+                        for exc in backoffs
+                        if not retry_state.is_handled_or_expired_backoff(exc, now=now_mono)
+                    ]
+                if backoffs:
+                    raise select_dominant_backoff(backoffs)
 
         collect()
         ordered = sorted(symbols)
@@ -3011,6 +3055,7 @@ class Owner:
                             error_type=type(exc).__name__,
                             retry_after=delay,
                             execution_delay=float(self.bot.live_value("execution_delay_seconds")),
+                            source_exc=exc,
                         )
                     else:
                         logging.warning(
@@ -3054,6 +3099,15 @@ class Owner:
                 isinstance(exc, _EXCHANGE_BACKPRESSURE_ERRORS)
                 or getattr(exc, "retry_after_seconds", 0.0) > 0.0
             ):
+                if self._current_io_retry.is_handled_or_expired_backoff(
+                    exc, now=self._schedule_clock()
+                ):
+                    self._defer_ordinary(
+                        "prepared_market_inputs_unavailable",
+                        phase="preparation",
+                        missing=("market_snapshot",),
+                    )
+                    return None, elapsed_ms
                 raise
             self._defer_ordinary("ordinary_transport_unavailable", phase="preparation")
             return None, elapsed_ms
@@ -3088,6 +3142,7 @@ class Owner:
                         error_type=type(exc).__name__,
                         retry_after=valid_retry_after,
                         execution_delay=execution_delay,
+                        source_exc=exc,
                     )
                 self._emit_transient_exchange_error_escalated(
                     surface="ordinary_preparation",
@@ -3476,12 +3531,22 @@ class Owner:
         except InvalidNonce:
             raise
         except NetworkError as exc:
+            now_mono = self._schedule_clock()
+            if self._current_io_retry.is_handled_or_expired_backoff(exc, now=now_mono):
+                recoverable_io_failure = True
+                logging.warning(
+                    "[risk] hsl current I/O unavailable | error_type=%s", type(exc).__name__
+                )
+                return dict(updated=False, current_io_unavailable=True)
             category = (
                 "exchange_backpressure"
                 if isinstance(exc, _EXCHANGE_BACKPRESSURE_ERRORS)
                 else "network"
             )
-            retry_after = getattr(exc, "retry_after_seconds", 0.0)
+            retry_after = self._current_io_retry.effective_retry_after(
+                exc, now=now_mono, retry_after=getattr(exc, "retry_after_seconds", 0.0)
+            )
+            self._last_transport_failure_exc = exc
             recoverable_io_failure = (
                 history_after_ordinary and category == "network" and (retry_after or 0.0) <= 0.0
             )
@@ -3718,6 +3783,7 @@ class Owner:
                                 error_type=error_type,
                                 retry_after=retry_after,
                                 execution_delay=float(self.bot.live_value("execution_delay_seconds")),
+                                source_exc=exc,
                             )
                             continue
                         if not self._record_transient_exchange_error_retry(
@@ -3730,12 +3796,15 @@ class Owner:
                         continue
                     self._transient_exchange_error_failures = 0
                     self._last_transient_exchange_error = None
+                    source_exc = getattr(self, "_last_transport_failure_exc", None)
+                    self._last_transport_failure_exc = None
                     self._current_io_retry.record_failure(
                         now=self._schedule_clock(),
                         category=category,
                         error_type=error_type,
                         retry_after=retry_after,
                         execution_delay=float(bot.live_value("execution_delay_seconds")),
+                        source_exc=source_exc,
                     )
                     continue
                 if result["updated"]:

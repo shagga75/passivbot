@@ -3007,3 +3007,107 @@ async def test_r16_ccxt_post_throttle_embargo_and_anchored_deadline(monkeypatch)
     # At t=145.1, the embargo has expired
     fake_now["t"] = 145.1
     assert p_anchor._fallback_gate.active_backoff() is None
+
+
+@pytest.mark.asyncio
+async def test_r17_owner_consumes_replayed_backoff_without_restarting_retry_and_honors_distinct_response(monkeypatch):
+    """Verify Owner handles one quote 429 once without doubling the retry window on fallback replay, while a distinct 429 still extends the deadline."""
+    from ccxt.base.errors import RateLimitExceeded
+    from live import hsl_live, market_snapshot as ms_mod
+
+    fake_now = {"t": 100.0}
+    monkeypatch.setattr(ms_mod.time, "monotonic", lambda: fake_now["t"])
+
+    def _rl(delay: float) -> RateLimitExceeded:
+        err = RateLimitExceeded(f"rl-{delay}")
+        err.retry_after_seconds = delay
+        return err
+
+    gate = ms_mod.FallbackRequestGate(max_concurrency=1)
+    exc1 = _rl(45.0)
+    gate.record_backoff(exc1)
+    assert ms_mod.quote_backoff_deadline_monotonic(exc1) == 145.0
+
+    owner = hsl_live.Owner.__new__(hsl_live.Owner)
+    owner._schedule_clock = lambda: fake_now["t"]
+    owner._current_io_retry = hsl_live.CurrentIoRetry()
+    owner.quotes = {}
+    owner._quote_tasks = {}
+    owner._quote_started = {}
+    owner._discard_quote_tasks = set()
+    owner._quote_cursor = 0
+    deferred = []
+    owner._defer_ordinary = lambda reason, **kw: deferred.append((reason, kw))
+
+    # 1. Owner handles original exc1 at t=100 -> retry_at=145.0, failures=1
+    recorded = owner._current_io_retry.record_failure(
+        now=fake_now["t"],
+        category="exchange_backpressure",
+        error_type="RateLimitExceeded",
+        retry_after=45.0,
+        execution_delay=2.0,
+        source_exc=exc1,
+    )
+    assert recorded is True
+    assert owner._current_io_retry.failures == 1
+    assert owner._current_io_retry.retry_at == 145.0
+
+    # 2. In-flight ordinary fallback replays the SAME exc1, collected at t=145.0 ->
+    #    consumed as prepared_market_inputs_unavailable, NO second retry window through t=190!
+    fake_now["t"] = 145.0
+
+    async def _replay():
+        raise exc1
+
+    t_ord = asyncio.create_task(_replay())
+    await asyncio.wait({t_ord})
+    owner._ordinary = t_ord
+    owner._ordinary_started_ms = 1_000
+    res, _elapsed = owner._collect_completed_ordinary(2_000)
+    assert res is None
+    assert deferred and deferred[-1][0] == "prepared_market_inputs_unavailable"
+    assert owner._current_io_retry.failures == 1
+    assert owner._current_io_retry.retry_at == 145.0
+
+    # Replaying exc1 through Owner.acquire_quotes is also consumed without raising
+    t_q = asyncio.create_task(_replay())
+    await asyncio.wait({t_q})
+    owner._quote_tasks = {"BTC/USDT:USDT": t_q}
+    owner._quote_started = {"BTC/USDT:USDT": 100.0}
+    quotes = await owner.acquire_quotes([])
+    assert quotes == {}
+    assert owner._current_io_retry.failures == 1
+    assert owner._current_io_retry.retry_at == 145.0
+
+    # 3. A DISTINCT second 429 (exc2) at t=115.0 with Retry-After: 45 extends retry_at to 160.0
+    fake_now["t"] = 115.0
+    exc2 = _rl(45.0)
+    gate.record_backoff(exc2)
+    assert ms_mod.quote_backoff_deadline_monotonic(exc2) == 160.0
+    recorded2 = owner._current_io_retry.record_failure(
+        now=fake_now["t"],
+        category="exchange_backpressure",
+        error_type="RateLimitExceeded",
+        retry_after=45.0,
+        execution_delay=2.0,
+        source_exc=exc2,
+    )
+    assert recorded2 is True
+    assert owner._current_io_retry.failures == 2
+    assert owner._current_io_retry.retry_at == 160.0
+
+    # 4. First-seen response collected late (t=108 for t=100+45=145) honors remaining 37s -> retry_at=145.0
+    retry_late = hsl_live.CurrentIoRetry()
+    fake_now["t"] = 100.0
+    exc3 = _rl(45.0)
+    ms_mod.FallbackRequestGate().record_backoff(exc3)
+    fake_now["t"] = 108.0
+    assert retry_late.record_failure(
+        now=fake_now["t"],
+        category="exchange_backpressure",
+        error_type="RateLimitExceeded",
+        retry_after=45.0,
+        execution_delay=2.0,
+        source_exc=exc3,
+    ) is True
+    assert retry_late.retry_at == 145.0
