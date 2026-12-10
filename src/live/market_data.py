@@ -292,12 +292,19 @@ async def filter_fresh_market_snapshot_creations(
                 len(planning_snapshot_invalid),
             )
 
+    within_fallback_budget = len(symbols) <= 20
+
     async def read(group):
         options = {}
-        if group != symbols and _accepts_kwarg(
-            bot._get_live_market_snapshots, "prefer_symbols"
-        ):
-            options["prefer_symbols"] = True
+        if group != symbols:
+            if within_fallback_budget and _accepts_kwarg(
+                bot._get_live_market_snapshots, "prefer_symbols"
+            ):
+                options["prefer_symbols"] = True
+            elif not within_fallback_budget and _accepts_kwarg(
+                bot._get_live_market_snapshots, "allow_symbol_fallback"
+            ):
+                options["allow_symbol_fallback"] = False
         return await bot._get_live_market_snapshots(
             group, max_age_ms=bot._live_market_snapshot_max_age_ms(),
             context="pre_create", allow_completed_candle_fallback=False,
@@ -548,6 +555,7 @@ async def get_live_market_snapshots(
     allow_completed_candle_fallback: bool = False,
     prefer_symbols: bool = False,
     refresh: bool = False,
+    allow_symbol_fallback: bool = True,
 ) -> dict[str, MarketSnapshot]:
     """Return live market snapshots without using in-progress candles."""
     ordered_symbols = list(dict.fromkeys(str(s) for s in symbols if s))
@@ -565,6 +573,10 @@ async def get_live_market_snapshots(
             getattr(provider, "get_snapshots", None), "prefer_symbols"
         ):
             provider_options["prefer_symbols"] = True
+        if not allow_symbol_fallback and _accepts_kwarg(
+            getattr(provider, "get_snapshots", None), "allow_symbol_fallback"
+        ):
+            provider_options["allow_symbol_fallback"] = False
         try:
             snapshots = await provider.get_snapshots(
                 ordered_symbols, max_age_ms=max_age_ms, **provider_options
@@ -703,7 +715,12 @@ async def get_live_market_snapshots(
 
 
 async def get_orchestrator_market_snapshots(
-    bot, symbols: list[str], *, refresh: bool = False, prefer_symbols: bool = False
+    bot,
+    symbols: list[str],
+    *,
+    refresh: bool = False,
+    prefer_symbols: bool = False,
+    allow_symbol_fallback: bool = True,
 ) -> dict[str, MarketSnapshot]:
     """Acquire current bid/ask/last snapshots without publishing planner state."""
     fetch_ttl_ms = bot._live_market_snapshot_fetch_max_age_ms()
@@ -721,6 +738,10 @@ async def get_orchestrator_market_snapshots(
                 getattr(provider, "get_snapshots", None), "prefer_symbols"
             ):
                 provider_options["prefer_symbols"] = True
+            if not allow_symbol_fallback and _accepts_kwarg(
+                getattr(provider, "get_snapshots", None), "allow_symbol_fallback"
+            ):
+                provider_options["allow_symbol_fallback"] = False
             snapshots = await provider.get_snapshots(
                 symbols, max_age_ms=fetch_ttl_ms, **provider_options
             )

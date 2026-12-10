@@ -14515,19 +14515,45 @@ class Passivbot:
             # exits. Partition inputs before Rust; never discard part of its output.
             market_snapshots = {}
             if len(symbols) > 1:
+                within_fallback_budget = len(symbols) <= 20
+                slots = asyncio.Semaphore(4) if within_fallback_budget else None
+                backoff_exc: BaseException | None = None
 
                 async def fetch_one(symbol):
-                    try:
-                        options = {}
+                    nonlocal backoff_exc
+                    if backoff_exc is not None:
+                        return {}
+                    options = {}
+                    if within_fallback_budget:
                         if market_data._accepts_kwarg(
                             self._get_orchestrator_market_snapshots, "prefer_symbols"
                         ):
                             options["prefer_symbols"] = True
-                        return await self._get_orchestrator_market_snapshots(
-                            [symbol], **options
-                        )
-                    except MarketSnapshotUnavailable:
-                        return {}
+                    elif market_data._accepts_kwarg(
+                        self._get_orchestrator_market_snapshots, "allow_symbol_fallback"
+                    ):
+                        options["allow_symbol_fallback"] = False
+
+                    async def _call():
+                        nonlocal backoff_exc
+                        if backoff_exc is not None:
+                            return {}
+                        try:
+                            return await self._get_orchestrator_market_snapshots(
+                                [symbol], **options
+                            )
+                        except BaseException as err:
+                            if market_data.is_owner_directed_backoff(err):
+                                backoff_exc = err
+                                raise
+                            if isinstance(err, MarketSnapshotUnavailable):
+                                return {}
+                            raise
+
+                    if slots is not None:
+                        async with slots:
+                            return await _call()
+                    return await _call()
 
                 # Reserve half the fetch-to-hard-TTL headroom for planning.
                 # A stalled probe must not age out independently ready quotes.
@@ -14549,12 +14575,22 @@ class Passivbot:
                     # Drain before planning or propagating structural failures:
                     # no orphaned reader may later mutate the freshness ledger.
                     results = await asyncio.gather(*tasks, return_exceptions=True)
+                backoffs: list[BaseException] = []
+                structural: BaseException | None = None
                 for task, result in zip(tasks, results):
                     if task in overdue and isinstance(result, asyncio.CancelledError):
                         continue
                     if isinstance(result, BaseException):
-                        raise result
+                        if market_data.is_owner_directed_backoff(result):
+                            backoffs.append(result)
+                        elif structural is None:
+                            structural = result
+                        continue
                     market_snapshots.update(result)
+                if structural is not None:
+                    raise structural
+                if backoffs:
+                    raise market_data.select_dominant_backoff(backoffs)
             unavailable = set(symbols) - set(market_snapshots)
             self._hsl_protective_unavailable_symbols.update(unavailable)
             logging.warning(
@@ -19019,6 +19055,7 @@ class Passivbot:
         allow_completed_candle_fallback: bool = False,
         prefer_symbols: bool = False,
         refresh: bool = False,
+        allow_symbol_fallback: bool = True,
     ) -> dict[str, MarketSnapshot]:
         """Return live market snapshots without using in-progress candles.
 
@@ -19034,6 +19071,7 @@ class Passivbot:
             allow_completed_candle_fallback=allow_completed_candle_fallback,
             prefer_symbols=prefer_symbols,
             refresh=refresh,
+            allow_symbol_fallback=allow_symbol_fallback,
         )
 
     async def _get_live_last_prices(
@@ -19054,33 +19092,41 @@ class Passivbot:
 
     async def _get_ordinary_market_snapshots(self, symbols, *, refresh=False, record_surface=True):
         split_read = False
-        read_start_ms = int(utc_ms())
+        within_fallback_budget = len(symbols) <= 20
         provider = getattr(self, "market_snapshot_provider", None)
+        cache_gen_fn = getattr(provider, "cache_generation", None) if provider is not None else None
+        start_gen = cache_gen_fn() if callable(cache_gen_fn) else None
 
         async def read(group):
             nonlocal split_read
             is_split = group != symbols
             split_read |= is_split
-            if is_split and len(group) == 1 and provider is not None:
+            if is_split and len(group) == 1 and provider is not None and start_gen is not None:
                 raise_pending = getattr(provider, "raise_pending_failure", None)
                 if callable(raise_pending):
                     raise_pending()
-                get_cached = getattr(provider, "get_cached", None)
-                if callable(get_cached):
-                    cached = get_cached(
+                get_since = getattr(provider, "get_cached_since_generation", None)
+                if callable(get_since):
+                    cached = get_since(
                         group[0],
+                        min_generation=start_gen,
                         now_ms=int(utc_ms()),
                         max_age_ms=self._live_market_snapshot_fetch_max_age_ms(),
                     )
-                    if cached is not None and cached.fetched_ms >= read_start_ms:
+                    if cached is not None:
                         return {group[0]: cached}
             options = {}
             if refresh:
                 options["refresh"] = True
-            if is_split and market_data._accepts_kwarg(
-                self._get_orchestrator_market_snapshots, "prefer_symbols"
-            ):
-                options["prefer_symbols"] = True
+            if is_split:
+                if within_fallback_budget and market_data._accepts_kwarg(
+                    self._get_orchestrator_market_snapshots, "prefer_symbols"
+                ):
+                    options["prefer_symbols"] = True
+                elif not within_fallback_budget and market_data._accepts_kwarg(
+                    self._get_orchestrator_market_snapshots, "allow_symbol_fallback"
+                ):
+                    options["allow_symbol_fallback"] = False
             if not record_surface or is_split:
                 options["record_surface"] = False
             return await self._get_orchestrator_market_snapshots(group, **options)
@@ -19121,10 +19167,15 @@ class Passivbot:
         record_surface: bool = True,
         refresh: bool = False,
         prefer_symbols: bool = False,
+        allow_symbol_fallback: bool = True,
     ) -> dict[str, MarketSnapshot]:
         """Acquire quotes and publish the cohort when it belongs to planning."""
         snapshots = await market_data.get_orchestrator_market_snapshots(
-            self, symbols, refresh=refresh, prefer_symbols=prefer_symbols
+            self,
+            symbols,
+            refresh=refresh,
+            prefer_symbols=prefer_symbols,
+            allow_symbol_fallback=allow_symbol_fallback,
         )
         if record_surface:
             self._record_market_snapshot_surface(symbols, snapshots)

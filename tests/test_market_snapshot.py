@@ -2072,3 +2072,261 @@ async def test_retry_after_gating_dominant_backoff_not_supported_and_refresh_sem
     )
     split_out = await Passivbot._get_ordinary_market_snapshots(bot, syms, refresh=True, record_surface=False)
     assert syms[0] in split_out and syms[1] not in split_out
+
+
+@pytest.mark.asyncio
+async def test_r12_protective_budget_prefer_fallback_same_ms_refresh_and_missing_batch(monkeypatch):
+    """Verify cohort fallback budget/backoff, prefer_symbols primary retry, generation refresh, and missing-symbol batch fallback."""
+    from types import SimpleNamespace
+    from ccxt.base.errors import NetworkError, RateLimitExceeded
+    from live import hsl_live, market_data, market_snapshot as ms_mod
+    from passivbot import Passivbot
+    import passivbot as pb_mod
+
+    def _rl(delay: float) -> RateLimitExceeded:
+        err = RateLimitExceeded(f"rl-{delay}")
+        err.retry_after_seconds = delay
+        return err
+
+    # 1a. >20 symbols in protective split must NOT fan out single-symbol fallback requests
+    syms24 = [f"S{i}/USDT:USDT" for i in range(24)]
+    fb24_calls = []
+    bulk24_calls = 0
+
+    async def bulk24():
+        nonlocal bulk24_calls
+        bulk24_calls += 1
+        raise NetworkError("bulk down")
+
+    async def fb24(ss):
+        fb24_calls.append(tuple(ss))
+        return {}
+
+    p24 = MarketSnapshotProvider(
+        exchange_name="binance",
+        fetch_tickers=bulk24,
+        fetch_fallback_tickers_for_symbols=fb24,
+    )
+    bot24 = SimpleNamespace(
+        exchange="binance",
+        market_snapshot_provider=p24,
+        positions={s: {"long": {"size": 1.0}} for s in syms24},
+        _live_market_snapshot_max_age_ms=lambda: 10_000,
+        _live_market_snapshot_fetch_max_age_ms=lambda: 5_000,
+        _log_symbols=lambda ss, limit=12: ",".join(list(ss)[:limit]),
+        _hsl_protective_unavailable_symbols=set(),
+        _record_market_snapshot_surface=lambda ss, snaps: None,
+    )
+    bot24._get_orchestrator_market_snapshots = (
+        lambda ss, record_surface=True, refresh=False, prefer_symbols=False, allow_symbol_fallback=True: (
+            market_data.get_orchestrator_market_snapshots(
+                bot24,
+                ss,
+                refresh=refresh,
+                prefer_symbols=prefer_symbols,
+                allow_symbol_fallback=allow_symbol_fallback,
+            )
+        )
+    )
+    with pytest.raises(Exception):
+        await Passivbot.calc_protective_panic_ideal_orders_orchestrator(
+            bot24,
+            target_psides_by_symbol={s: {"long"} for s in syms24},
+        )
+    assert fb24_calls == []
+    assert bulk24_calls == 2
+
+    # 1b. <=20 symbols in protective split: bounded concurrency <=4, stops after backoff, propagates dominant 45s
+    syms8 = [f"P{i}/USDT:USDT" for i in range(8)]
+    in_flight = 0
+    max_in_flight = 0
+    fb8_calls = []
+    bulk8_calls = 0
+    gate = asyncio.Event()
+
+    async def bulk8():
+        nonlocal bulk8_calls
+        bulk8_calls += 1
+        if bulk8_calls == 1:
+            return {syms8[0]: {"bid": 10.0, "ask": 10.2, "last": 10.1}}
+        raise NetworkError("bulk down")
+
+    async def fb8(ss):
+        nonlocal in_flight, max_in_flight
+        sym = ss[0]
+        fb8_calls.append(sym)
+        in_flight += 1
+        max_in_flight = max(max_in_flight, in_flight)
+        try:
+            if sym == syms8[1]:
+                await asyncio.sleep(0.01)
+                gate.set()
+                raise _rl(10.0)
+            if sym == syms8[2]:
+                await gate.wait()
+                await asyncio.sleep(0.01)
+                raise _rl(45.0)
+            await asyncio.sleep(0.02)
+            return {sym: {"bid": 10.0, "ask": 10.2, "last": 10.1}}
+        finally:
+            in_flight -= 1
+
+    p8 = MarketSnapshotProvider(
+        exchange_name="binance",
+        fetch_tickers=bulk8,
+        fetch_fallback_tickers_for_symbols=fb8,
+    )
+    bot8 = SimpleNamespace(
+        exchange="binance",
+        market_snapshot_provider=p8,
+        positions={s: {"long": {"size": 1.0}} for s in syms8},
+        _live_market_snapshot_max_age_ms=lambda: 10_000,
+        _live_market_snapshot_fetch_max_age_ms=lambda: 5_000,
+        _log_symbols=lambda ss, limit=12: ",".join(list(ss)[:limit]),
+        _hsl_protective_unavailable_symbols=set(),
+        _record_market_snapshot_surface=lambda ss, snaps: None,
+    )
+    bot8._get_orchestrator_market_snapshots = (
+        lambda ss, record_surface=True, refresh=False, prefer_symbols=False, allow_symbol_fallback=True: (
+            market_data.get_orchestrator_market_snapshots(
+                bot8,
+                ss,
+                refresh=refresh,
+                prefer_symbols=prefer_symbols,
+                allow_symbol_fallback=allow_symbol_fallback,
+            )
+        )
+    )
+    with pytest.raises(RateLimitExceeded) as exc8:
+        await Passivbot.calc_protective_panic_ideal_orders_orchestrator(
+            bot8,
+            target_psides_by_symbol={s: {"long"} for s in syms8},
+        )
+    assert max_in_flight <= 4
+    assert len(fb8_calls) <= 4
+    assert getattr(exc8.value, "retry_after_seconds", None) == 45.0
+
+    # 1c. 8-slot HSL quote owner stops starting fallback requests after first rate limit
+    hsl_fb_calls = []
+
+    async def hsl_bulk():
+        raise NetworkError("bulk down")
+
+    async def hsl_fb(ss):
+        hsl_fb_calls.append(ss[0])
+        raise _rl(20.0)
+
+    p_hsl = MarketSnapshotProvider(
+        exchange_name="binance",
+        fetch_tickers=hsl_bulk,
+        fetch_fallback_tickers_for_symbols=hsl_fb,
+    )
+    bot_hsl = SimpleNamespace(
+        exchange="binance",
+        market_snapshot_provider=p_hsl,
+        _live_market_snapshot_max_age_ms=lambda: 10_000,
+        _live_market_snapshot_fetch_max_age_ms=lambda: 5_000,
+        _log_symbols=lambda ss, limit=12: ",".join(list(ss)[:limit]),
+        _record_market_snapshot_surface=lambda ss, snaps: None,
+    )
+    bot_hsl._get_orchestrator_market_snapshots = (
+        lambda ss, record_surface=True, refresh=False, prefer_symbols=False, allow_symbol_fallback=True: (
+            market_data.get_orchestrator_market_snapshots(
+                bot_hsl,
+                ss,
+                refresh=refresh,
+                prefer_symbols=prefer_symbols,
+                allow_symbol_fallback=allow_symbol_fallback,
+            )
+        )
+    )
+    owner = hsl_live.Owner.__new__(hsl_live.Owner)
+    owner.bot = bot_hsl
+    owner._quote_tasks = {}
+    owner._quote_started = {}
+    owner._discard_quote_tasks = set()
+    owner._quote_cursor = 0
+    with pytest.raises(RateLimitExceeded) as exc_hsl:
+        await owner.acquire_quotes(syms8)
+    assert len(hsl_fb_calls) == 1
+    assert getattr(exc_hsl.value, "retry_after_seconds", None) == 20.0
+
+    # 2. prefer_symbols returning no usable row falls through to primary bulk retry
+    bulk_retry_calls = 0
+
+    async def bulk_recovers():
+        nonlocal bulk_retry_calls
+        bulk_retry_calls += 1
+        return {"HELD/USDT:USDT": {"bid": 99.0, "ask": 101.0, "last": 100.0}}
+
+    p_pref = MarketSnapshotProvider(
+        exchange_name="binance",
+        fetch_tickers=bulk_recovers,
+        fetch_fallback_tickers_for_symbols=lambda _s: asyncio.sleep(0, result={}),
+    )
+    got = await p_pref.get_snapshots(["HELD/USDT:USDT"], max_age_ms=5_000, prefer_symbols=True)
+    assert bulk_retry_calls == 1
+    assert got["HELD/USDT:USDT"].last == 100.0
+
+    # 3. Same-millisecond forced Bitunix split must NOT reuse pre-existing cached held quote
+    fixed_now = 1_700_000_000_000
+    monkeypatch.setattr(ms_mod, "utc_ms", lambda: fixed_now)
+    monkeypatch.setattr(pb_mod, "utc_ms", lambda: fixed_now)
+    targeted_calls = []
+
+    async def bitunix_targeted(ss, *, max_age_ms=10_000):
+        targeted_calls.append(tuple(ss))
+        if len(targeted_calls) == 1:
+            return {"HELD/USDT:USDT": {"bid": 50.0, "ask": 50.2, "last": 50.1, "snapshot_received_ms": fixed_now}}
+        if "FLAT/USDT:USDT" in ss:
+            return {"FLAT/USDT:USDT": {"bid": 10.0, "ask": 10.2, "last": 10.1, "snapshot_received_ms": fixed_now - 2_000}}
+        return {}
+
+    p_same_ms = MarketSnapshotProvider(
+        exchange_name="bitunix",
+        fetch_tickers=None,
+        fetch_market_tickers_for_symbols=bitunix_targeted,
+        ticker_strategy="symbols",
+    )
+    await p_same_ms.get_snapshots(["HELD/USDT:USDT"], max_age_ms=5_000)
+    bot_bu = SimpleNamespace(
+        exchange="bitunix",
+        market_snapshot_provider=p_same_ms,
+        positions={"HELD/USDT:USDT": {"long": {"size": 1.0}}},
+        open_orders={},
+        _live_market_snapshot_max_age_ms=lambda: 10_000,
+        _live_market_snapshot_fetch_max_age_ms=lambda: 5_000,
+        _log_symbols=lambda ss, limit=12: ",".join(list(ss)[:limit]),
+        _record_market_snapshot_surface=lambda ss, snaps: None,
+        _emit_live_event=lambda *a, **k: None,
+    )
+    bot_bu._get_orchestrator_market_snapshots = (
+        lambda ss, record_surface=True, refresh=False, prefer_symbols=False, allow_symbol_fallback=True: (
+            market_data.get_orchestrator_market_snapshots(
+                bot_bu,
+                ss,
+                refresh=refresh,
+                prefer_symbols=prefer_symbols,
+                allow_symbol_fallback=allow_symbol_fallback,
+            )
+        )
+    )
+    with pytest.raises(MarketSnapshotUnavailable):
+        await Passivbot._get_ordinary_market_snapshots(
+            bot_bu, ["HELD/USDT:USDT", "FLAT/USDT:USDT"], refresh=True, record_surface=False
+        )
+    assert ("HELD/USDT:USDT",) in targeted_calls
+    assert ("FLAT/USDT:USDT",) not in targeted_calls
+
+    # 4. Successful bulk omitting B falls back to per-symbol when missing-symbol batch fails transiently
+    p_miss = MarketSnapshotProvider(
+        exchange_name="bitget",
+        fetch_tickers=lambda: asyncio.sleep(0, result={"A/USDT:USDT": {"bid": 10.0, "ask": 10.2, "last": 10.1}}),
+        fetch_tickers_for_symbols=lambda _s: (_ for _ in ()).throw(NetworkError("batch down")),
+        fetch_fallback_tickers_for_symbols=lambda ss: asyncio.sleep(
+            0, result={s: {"bid": 20.0, "ask": 20.2, "last": 20.1} for s in ss}
+        ),
+    )
+    got_miss = await p_miss.get_snapshots(["A/USDT:USDT", "B/USDT:USDT"], max_age_ms=5_000)
+    assert got_miss["A/USDT:USDT"].last == 10.1
+    assert got_miss["B/USDT:USDT"].last == 20.1

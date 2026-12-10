@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
+import time
 import weakref
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable, Iterable, Optional
@@ -121,14 +122,56 @@ class MarketSnapshotProvider:
         self._cache_sink = cache_sink
         self._log = logger or logging.getLogger("passivbot.market_snapshot")
         self._cache: dict[str, MarketSnapshot] = {}
+        self._cache_generation: int = 0
+        self._cache_write_gen: dict[str, int] = {}
         self._fetch_task: Optional[asyncio.Task] = None
         self._symbol_fetch_tasks: dict[tuple, asyncio.Task] = {}
         self._pending_failures: dict[asyncio.Task, Exception] = {}
         self._observed_tasks = weakref.WeakSet()
         self._fallback_tasks = weakref.WeakSet()
+        self._fallback_semaphore = asyncio.Semaphore(4)
+        self._fallback_backoff_state: Optional[tuple[float, BaseException]] = None
         self._active_readers: dict[asyncio.Task, int] = {}
         self._closing = False
         self._shutdown_tasks: tuple[asyncio.Task, ...] = ()
+
+    def cache_generation(self) -> int:
+        return self._cache_generation
+
+    def get_cached_since_generation(
+        self,
+        symbol: str,
+        *,
+        min_generation: int,
+        now_ms: Optional[int] = None,
+        max_age_ms: int = 10_000,
+    ) -> Optional[MarketSnapshot]:
+        if self._cache_write_gen.get(symbol, 0) <= min_generation:
+            return None
+        return self.get_cached(symbol, now_ms=now_ms, max_age_ms=max_age_ms)
+
+    def _active_fallback_backoff(self) -> Optional[BaseException]:
+        state = self._fallback_backoff_state
+        if state is None:
+            return None
+        until, exc = state
+        if time.monotonic() < until:
+            return exc
+        self._fallback_backoff_state = None
+        return None
+
+    def _record_fallback_backoff(self, exc: BaseException) -> None:
+        delay = max(1.0, _backoff_retry_after_seconds(exc))
+        until = time.monotonic() + delay
+        prev = self._active_fallback_backoff()
+        if prev is not None and self._fallback_backoff_state is not None:
+            prev_until, _ = self._fallback_backoff_state
+            self._fallback_backoff_state = (
+                max(prev_until, until),
+                select_dominant_backoff((prev, exc)),
+            )
+        else:
+            self._fallback_backoff_state = (until, exc)
 
     def get_cached(self, symbol: str, *, now_ms: int, max_age_ms: int) -> Optional[MarketSnapshot]:
         snap = self._cache.get(symbol)
@@ -162,6 +205,7 @@ class MarketSnapshotProvider:
         max_age_ms: int = 10_000,
         refresh: bool = False,
         prefer_symbols: bool = False,
+        allow_symbol_fallback: bool = True,
     ) -> dict[str, MarketSnapshot]:
         self._ensure_open()
         ordered_symbols = list(dict.fromkeys(str(s) for s in symbols if s))
@@ -193,13 +237,14 @@ class MarketSnapshotProvider:
                 f"missing={len(missing)}"
             )
 
-        read_start_ms = int(utc_ms())
+        start_gen = self._cache_generation
         try:
             fetched, source = await self._fetch_tickers_for_missing(
                 missing,
                 max_age_ms=max_age_ms,
                 refresh=refresh,
                 prefer_symbols=prefer_symbols,
+                allow_symbol_fallback=allow_symbol_fallback,
             )
         except Exception as exc:
             if is_owner_directed_backoff(exc):
@@ -234,7 +279,7 @@ class MarketSnapshotProvider:
             snap = self.get_cached(symbol, now_ms=fetched_ms, max_age_ms=max_age_ms)
             if snap is None:
                 continue
-            if refresh and symbol not in received and snap.fetched_ms < read_start_ms:
+            if refresh and symbol not in received and self._cache_write_gen.get(symbol, 0) <= start_gen:
                 continue
             out[symbol] = snap
 
@@ -245,8 +290,10 @@ class MarketSnapshotProvider:
             and self._has_symbol_fetcher()
         ):
             try:
-                symbol_fetched = await self._fetch_tickers_for_symbols_shared(
-                    missing_after, max_age_ms=max_age_ms
+                symbol_fetched = await self._fetch_symbol_batch_with_fallback(
+                    missing_after,
+                    max_age_ms=max_age_ms,
+                    allow_symbol_fallback=allow_symbol_fallback and not prefer_symbols,
                 )
             except Exception as exc:
                 if is_owner_directed_backoff(exc):
@@ -279,7 +326,7 @@ class MarketSnapshotProvider:
                 snap = self.get_cached(symbol, now_ms=retry_ms, max_age_ms=max_age_ms)
                 if snap is None:
                     continue
-                if refresh and symbol not in retry_received and snap.fetched_ms < read_start_ms:
+                if refresh and symbol not in retry_received and self._cache_write_gen.get(symbol, 0) <= start_gen:
                     continue
                 out[symbol] = snap
             retry_misses = [symbol for symbol in missing_after if symbol not in out]
@@ -329,10 +376,33 @@ class MarketSnapshotProvider:
         if fetcher is None:
             return {}
         requested = tuple(dict.fromkeys(str(symbol) for symbol in symbols if symbol))
+        if len(requested) > 20:
+            raise MarketSnapshotUnavailable(
+                f"[market] refusing single-symbol ticker fan-out for {self.exchange_name}; "
+                f"symbols={len(requested)}"
+            )
+        active_backoff = self._active_fallback_backoff()
+        if active_backoff is not None:
+            raise active_backoff
         key = ("fallback", requested)
         task = self._symbol_fetch_tasks.get(key)
         if task is None or task.done():
-            task = asyncio.create_task(self._fetch_validated(fetcher, list(requested)))
+            async def _run_guarded() -> dict[str, Any]:
+                active = self._active_fallback_backoff()
+                if active is not None:
+                    raise active
+                async with self._fallback_semaphore:
+                    active = self._active_fallback_backoff()
+                    if active is not None:
+                        raise active
+                    try:
+                        return await self._fetch_validated(fetcher, list(requested))
+                    except BaseException as exc:
+                        if is_owner_directed_backoff(exc):
+                            self._record_fallback_backoff(exc)
+                        raise
+
+            task = asyncio.create_task(_run_guarded())
             self._symbol_fetch_tasks[key] = task
             self._fallback_tasks.add(task)
 
@@ -344,6 +414,58 @@ class MarketSnapshotProvider:
             task.add_done_callback(finished)
         return await self._await_shared(task)
 
+    def _has_usable_requested_ticker(
+        self,
+        fetched: dict[str, Any],
+        missing: list[str],
+        *,
+        now_ms: int,
+        max_age_ms: int,
+        source: str,
+    ) -> bool:
+        for symbol in missing:
+            if symbol not in fetched:
+                continue
+            snap = self._snapshot_from_ticker(
+                symbol, fetched[symbol], fetched_ms=now_ms, source=source
+            )
+            if snap is not None and snap.is_fresh(now_ms, max_age_ms):
+                return True
+        return False
+
+    async def _fetch_symbol_batch_with_fallback(
+        self,
+        symbols: list[str],
+        *,
+        max_age_ms: int,
+        allow_symbol_fallback: bool = True,
+    ) -> dict[str, Any]:
+        try:
+            fetched = await self._fetch_tickers_for_symbols_shared(
+                symbols, max_age_ms=max_age_ms
+            )
+            self._fallback_backoff_state = None
+            return fetched
+        except (MarketSnapshotUnavailable, NetworkError, OSError) as exc:
+            if (
+                self._closing
+                or is_owner_directed_backoff(exc)
+                or not allow_symbol_fallback
+                or self._fetch_fallback_tickers_for_symbols is None
+            ):
+                raise
+            self._log.warning(
+                "[market] symbol-batch ticker snapshot fetch failed; falling back to per-symbol tickers | "
+                "exchange=%s symbols=%s error_type=%s action=fallback_symbols",
+                self.exchange_name,
+                len(symbols),
+                bounded_exception_type(exc),
+            )
+            try:
+                return await self._fetch_fallback_tickers_for_symbols_shared(symbols)
+            except NotSupported:
+                raise exc
+
     async def _fetch_tickers_for_missing(
         self,
         missing: list[str],
@@ -351,37 +473,24 @@ class MarketSnapshotProvider:
         max_age_ms: int,
         refresh: bool,
         prefer_symbols: bool = False,
+        allow_symbol_fallback: bool = True,
     ) -> tuple[dict[str, Any], str]:
         targeted_refresh = refresh and self._fetch_market_tickers_for_symbols is not None
         if (self._ticker_strategy == "symbols" or targeted_refresh) and self._has_symbol_fetcher():
-            try:
-                fetched = await self._fetch_tickers_for_symbols_shared(
-                    missing, max_age_ms=max_age_ms
-                )
-                return fetched, "fetch_tickers_symbols"
-            except (MarketSnapshotUnavailable, NetworkError, OSError) as exc:
-                if (
-                    self._closing
-                    or is_owner_directed_backoff(exc)
-                    or self._fetch_fallback_tickers_for_symbols is None
-                ):
-                    raise
-                self._log.warning(
-                    "[market] symbol-batch ticker snapshot fetch failed; falling back to per-symbol tickers | "
-                    "exchange=%s symbols=%s error_type=%s action=fallback_symbols",
-                    self.exchange_name,
-                    len(missing),
-                    bounded_exception_type(exc),
-                )
-                try:
-                    fetched = await self._fetch_fallback_tickers_for_symbols_shared(missing)
-                    return fetched, "fetch_tickers_symbols"
-                except NotSupported:
-                    raise exc
-        if prefer_symbols and self._fetch_fallback_tickers_for_symbols is not None:
+            fetched = await self._fetch_symbol_batch_with_fallback(
+                missing,
+                max_age_ms=max_age_ms,
+                allow_symbol_fallback=allow_symbol_fallback,
+            )
+            return fetched, "fetch_tickers_symbols"
+        if (
+            prefer_symbols
+            and allow_symbol_fallback
+            and self._fetch_fallback_tickers_for_symbols is not None
+        ):
+            fetched = None
             try:
                 fetched = await self._fetch_fallback_tickers_for_symbols_shared(missing)
-                return fetched, "fetch_tickers_symbols"
             except (MarketSnapshotUnavailable, NetworkError, OSError, NotSupported) as exc:
                 if self._closing or is_owner_directed_backoff(exc):
                     raise
@@ -391,15 +500,29 @@ class MarketSnapshotProvider:
                             f"[market] per-symbol ticker fallback unsupported | exchange={self.exchange_name}"
                         ) from exc
                     raise
+            if fetched is not None:
+                if (
+                    self._has_usable_requested_ticker(
+                        fetched,
+                        missing,
+                        now_ms=int(utc_ms()),
+                        max_age_ms=max_age_ms,
+                        source="fetch_tickers_symbols",
+                    )
+                    or (self._fetch_tickers is None and not self._has_symbol_fetcher())
+                ):
+                    return fetched, "fetch_tickers_symbols"
         if self._fetch_tickers is not None:
             try:
                 fetched = await self._fetch_tickers_shared()
+                self._fallback_backoff_state = None
                 return fetched, "fetch_tickers"
             except (MarketSnapshotUnavailable, NetworkError, OSError) as exc:
                 if (
                     self._closing
                     or is_owner_directed_backoff(exc)
                     or prefer_symbols
+                    or not allow_symbol_fallback
                     or self._fetch_fallback_tickers_for_symbols is None
                 ):
                     raise
@@ -415,8 +538,10 @@ class MarketSnapshotProvider:
                     return fetched, "fetch_tickers_symbols"
                 except NotSupported:
                     raise exc
-        fetched = await self._fetch_tickers_for_symbols_shared(
-            missing, max_age_ms=max_age_ms
+        fetched = await self._fetch_symbol_batch_with_fallback(
+            missing,
+            max_age_ms=max_age_ms,
+            allow_symbol_fallback=allow_symbol_fallback and not prefer_symbols,
         )
         return fetched, "fetch_tickers_symbols"
 
@@ -610,6 +735,8 @@ class MarketSnapshotProvider:
             if previous is not None and snap.fetched_ms < previous.fetched_ms <= now_ms:
                 continue
             self._cache[symbol] = snap
+            self._cache_generation += 1
+            self._cache_write_gen[symbol] = self._cache_generation
             if self._cache_sink is not None:
                 try:
                     self._cache_sink(symbol, float(snap.last), snap.fetched_ms)
