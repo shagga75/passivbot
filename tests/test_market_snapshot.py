@@ -2872,3 +2872,138 @@ async def test_r15_native_market_id_primary_backoff_embargo_and_symbol_scoped_re
     await p_ab.get_snapshots(["A/USDT:USDT", "B/USDT:USDT"], max_age_ms=5_000, refresh=True)
     assert [e["status"] for e in seen] == ["degraded", "degraded", "degraded", "recovered"]
     assert seen[-1]["consecutive_count"] == 3
+
+
+@pytest.mark.asyncio
+async def test_r16_ccxt_post_throttle_embargo_and_anchored_deadline(monkeypatch):
+    """Verify fallback queued inside CCXT throttle aborts before transport on primary 429, and embargo deadline stays anchored to original response."""
+    import ccxt.async_support as ccxt_async
+    from ccxt.base.errors import NetworkError, RateLimitExceeded
+    from exchanges.binance import BinanceBot
+    from exchanges.ccxt_bot import CCXTBot
+    from live import market_snapshot as ms_mod
+
+    def _rl(delay: float) -> RateLimitExceeded:
+        err = RateLimitExceeded(f"rl-{delay}")
+        err.retry_after_seconds = delay
+        return err
+
+    # 1. Real CCXT async binanceusdm & bybit with enableRateLimit=True + maxRetriesOnFailure=2:
+    #    fallback queued inside throttle() must NOT reach transport after primary 429.
+    for venue in ("binance", "bybit"):
+        throttle_entered = asyncio.Event()
+        throttle_release = asyncio.Event()
+        transport_calls = []
+
+        if venue == "binance":
+            client = ccxt_async.binanceusdm({"enableRateLimit": True, "options": {"maxRetriesOnFailure": 2}})
+            market = {
+                "id": "BTCUSDT", "symbol": "BTC/USDT:USDT", "base": "BTC", "quote": "USDT",
+                "settle": "USDT", "linear": True, "swap": True, "contract": True, "active": True,
+                "type": "swap",
+            }
+            bot = BinanceBot.__new__(BinanceBot)
+            bot.exchange = "binance"
+            bot.markets_dict = {"BTC/USDT:USDT": market}
+            bot.symbol_ids = {"BTC/USDT:USDT": "BTCUSDT"}
+            bot.cca = client
+        else:
+            client = ccxt_async.bybit({"enableRateLimit": True, "options": {"maxRetriesOnFailure": 2}})
+            market = {
+                "id": "BTCUSDT", "symbol": "BTC/USDT:USDT", "base": "BTC", "quote": "USDT",
+                "settle": "USDT", "linear": True, "swap": True, "contract": True, "active": True,
+                "type": "swap",
+            }
+            bot = CCXTBot.__new__(CCXTBot)
+            bot.exchange = "bybit"
+            bot.markets_dict = {"BTC/USDT:USDT": market}
+            bot.cca = client
+
+        client.markets = {"BTC/USDT:USDT": market}
+        client.markets_by_id = {"BTCUSDT": [market]}
+
+        async def _fake_throttle(cost=1):
+            throttle_entered.set()
+            await throttle_release.wait()
+
+        async def _fake_fetch(url, method="GET", headers=None, body=None):
+            transport_calls.append((method, url))
+            return {}
+
+        client.throttle = _fake_throttle
+        client.fetch = _fake_fetch
+
+        bulk_count = 0
+
+        async def _bulk():
+            nonlocal bulk_count
+            bulk_count += 1
+            if bulk_count == 1:
+                raise NetworkError("bulk transient")
+            raise _rl(45.0)
+
+        prov = MarketSnapshotProvider(
+            exchange_name=venue,
+            fetch_tickers=_bulk,
+            fetch_fallback_tickers_for_symbols=bot.fetch_fallback_tickers_for_symbols,
+        )
+        try:
+            t_fb = asyncio.create_task(prov.get_snapshots(["BTC/USDT:USDT"], max_age_ms=5_000))
+            await throttle_entered.wait()
+            with pytest.raises(RateLimitExceeded) as exc_pri:
+                await prov.get_snapshots(["BTC/USDT:USDT"], max_age_ms=5_000)
+            assert getattr(exc_pri.value, "retry_after_seconds", None) == 45.0
+            throttle_release.set()
+            with pytest.raises(RateLimitExceeded) as exc_fb:
+                await t_fb
+            assert getattr(exc_fb.value, "retry_after_seconds", None) == 45.0
+            assert transport_calls == [], f"{venue} dispatched fallback to transport after primary 429: {transport_calls}"
+        finally:
+            await client.close()
+
+    # 2. Anchored embargo deadline: one 429 at t=100 (Retry-After: 45) -> deadline stays 145.0
+    #    even when an in-flight fallback completes and rethrows the active embargo at t=108.
+    fake_now = {"t": 100.0}
+    monkeypatch.setattr(ms_mod.time, "monotonic", lambda: fake_now["t"])
+
+    fb_in_flight = asyncio.Event()
+    fb_done = asyncio.Event()
+    bulk_calls = 0
+
+    async def _bulk_anchor():
+        nonlocal bulk_calls
+        bulk_calls += 1
+        if bulk_calls == 1:
+            raise NetworkError("bulk down")
+        raise _rl(45.0)
+
+    async def _fb_anchor(ss, *, request_gate=None):
+        fb_in_flight.set()
+        await fb_done.wait()
+        active = request_gate.active_backoff() if request_gate is not None else None
+        if active is not None:
+            raise active
+        return {}
+
+    p_anchor = MarketSnapshotProvider(
+        exchange_name="bybit",
+        fetch_tickers=_bulk_anchor,
+        fetch_fallback_tickers_for_symbols=_fb_anchor,
+    )
+    t_fb = asyncio.create_task(p_anchor.get_snapshots(["A/USDT:USDT"], max_age_ms=5_000))
+    await fb_in_flight.wait()
+    with pytest.raises(RateLimitExceeded):
+        await p_anchor.get_snapshots(["B/USDT:USDT"], max_age_ms=5_000)
+    assert p_anchor._fallback_gate._backoff_state is not None
+    assert p_anchor._fallback_gate._backoff_state[0] == 145.0
+
+    # Advance monotonic clock to t=108.0 and finish the in-flight fallback
+    fake_now["t"] = 108.0
+    fb_done.set()
+    with pytest.raises(RateLimitExceeded):
+        await t_fb
+    assert p_anchor._fallback_gate._backoff_state[0] == 145.0
+
+    # At t=145.1, the embargo has expired
+    fake_now["t"] = 145.1
+    assert p_anchor._fallback_gate.active_backoff() is None

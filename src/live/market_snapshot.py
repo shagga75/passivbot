@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
+from functools import wraps
 import inspect
 import logging
 import math
@@ -59,12 +61,45 @@ def select_dominant_backoff(backoffs: Iterable[BaseException]) -> BaseException:
     )
 
 
+_active_fallback_gate: contextvars.ContextVar[Optional["FallbackRequestGate"]] = (
+    contextvars.ContextVar("market_snapshot_fallback_gate", default=None)
+)
+
+
+class _FallbackEmbargoAbort(BaseException):
+    """Escape CCXT internal retry loops immediately when a fallback hits an active embargo."""
+
+    def __init__(self, backoff: BaseException) -> None:
+        super().__init__()
+        self.backoff = backoff
+
+
+def install_fallback_transport_guard(client: Any) -> None:
+    """Recheck the active fallback embargo at client.fetch after CCXT throttling."""
+    fetch = getattr(client, "fetch", None)
+    if not callable(fetch) or getattr(fetch, "_is_market_snapshot_fallback_guard", False):
+        return
+
+    @wraps(fetch)
+    async def guarded_fetch(*args: Any, **kwargs: Any) -> Any:
+        gate = _active_fallback_gate.get()
+        if gate is not None:
+            active = gate.active_backoff()
+            if active is not None:
+                raise _FallbackEmbargoAbort(active)
+        return await fetch(*args, **kwargs)
+
+    guarded_fetch._is_market_snapshot_fallback_guard = True  # type: ignore[attr-defined]
+    client.fetch = guarded_fetch
+
+
 class FallbackRequestGate:
     """Provider-owned sequential wire-request permit and exchange-directed backoff embargo."""
 
     def __init__(self, *, max_concurrency: int = 1) -> None:
         self._semaphore = asyncio.Semaphore(max(1, int(max_concurrency)))
         self._backoff_state: Optional[tuple[float, BaseException]] = None
+        self._recorded_backoffs: weakref.WeakSet[BaseException] = weakref.WeakSet()
 
     def active_backoff(self) -> Optional[BaseException]:
         state = self._backoff_state
@@ -77,6 +112,9 @@ class FallbackRequestGate:
         return None
 
     def record_backoff(self, exc: BaseException) -> None:
+        if exc in self._recorded_backoffs:
+            return
+        self._recorded_backoffs.add(exc)
         delay = max(1.0, _backoff_retry_after_seconds(exc))
         until = time.monotonic() + delay
         prev = self.active_backoff()
@@ -89,7 +127,14 @@ class FallbackRequestGate:
         else:
             self._backoff_state = (until, exc)
 
-    async def run(self, request_factory: Callable[[], Awaitable[Any]]) -> Any:
+    async def run(
+        self,
+        request_factory: Callable[[], Awaitable[Any]],
+        *,
+        client: Any = None,
+    ) -> Any:
+        if client is not None:
+            install_fallback_transport_guard(client)
         active = self.active_backoff()
         if active is not None:
             raise active
@@ -97,12 +142,17 @@ class FallbackRequestGate:
             active = self.active_backoff()
             if active is not None:
                 raise active
+            token = _active_fallback_gate.set(self)
             try:
                 return await request_factory()
+            except _FallbackEmbargoAbort as abort:
+                raise abort.backoff
             except BaseException as exc:
                 if is_owner_directed_backoff(exc):
                     self.record_backoff(exc)
                 raise
+            finally:
+                _active_fallback_gate.reset(token)
 
 
 def _callable_accepts_kwarg(fn: Any, name: str) -> bool:

@@ -1325,7 +1325,7 @@ class CCXTBot(Passivbot):
             active = gate.active_backoff()
             if active is not None:
                 return symbol, None, None
-            raw = await gate.run(lambda: self.cca.fetch_ticker(symbol))
+            raw = await gate.run(lambda: self.cca.fetch_ticker(symbol), client=self.cca)
             received_ms = int(utc_ms())
             return symbol, raw, received_ms
 

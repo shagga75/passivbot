@@ -470,7 +470,8 @@ class BinanceBot(CCXTBot):
             if not market_id:
                 return symbol, None, None, None
             raw = await gate.run(
-                lambda: self.cca.fapipublic_get_ticker_bookticker({"symbol": market_id})
+                lambda: self.cca.fapipublic_get_ticker_bookticker({"symbol": market_id}),
+                client=self.cca,
             )
             received_ms = int(utc_ms())
             return symbol, market_id, raw, received_ms
