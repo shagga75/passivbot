@@ -3220,3 +3220,101 @@ async def test_r18_latest_absolute_deadline_and_first_seen_headerless_429_and_in
     with pytest.raises(InvalidNonce) as nonce_exc:
         await owner.acquire_quotes([])
     assert nonce_exc.value is exc_nonce
+
+
+@pytest.mark.asyncio
+async def test_r19_hyperliquid_fallback_shared_gate_and_mixed_429_nonce_preservation(monkeypatch):
+    """Verify Hyperliquid direct allMids/symbol fallback uses shared provider gate, and mixed 429 + InvalidNonce preserves the nonce signal after the timed embargo."""
+    from types import SimpleNamespace
+    from ccxt.base.errors import InvalidNonce, NetworkError, RateLimitExceeded
+    from live import hsl_live, market_data, market_snapshot as ms_mod
+
+    fake_now = {"t": 100.0}
+    monkeypatch.setattr(ms_mod.time, "monotonic", lambda: fake_now["t"])
+
+    def _rl(delay: float) -> RateLimitExceeded:
+        err = RateLimitExceeded(f"rl-{delay}")
+        err.retry_after_seconds = delay
+        return err
+
+    # 1. Hyperliquid direct allMids & fetch_tickers_for_symbols honor provider._fallback_gate
+    hl_mids_calls = 0
+    hl_sym_calls = 0
+
+    async def _hl_fetch(url, **kw):
+        nonlocal hl_mids_calls
+        hl_mids_calls += 1
+        raise _rl(45.0)
+
+    async def _hl_sym(ss):
+        nonlocal hl_sym_calls
+        hl_sym_calls += 1
+        return {}
+
+    prov_hl = MarketSnapshotProvider(
+        exchange_name="hyperliquid",
+        fetch_tickers=lambda: (_ for _ in ()).throw(NetworkError("bulk down")),
+    )
+    bot_hl = SimpleNamespace(
+        exchange="hyperliquid",
+        market_snapshot_provider=prov_hl,
+        cca=SimpleNamespace(fetch=_hl_fetch),
+        _hl_info_url=lambda: "https://example.invalid/info",
+        symbol_ids={"BTC/USDT:USDT": "BTC", "ETH/USDT:USDT": "ETH"},
+        fetch_tickers_for_symbols=_hl_sym,
+        _log_symbols=lambda ss, limit=12: ",".join(list(ss)[:limit]),
+    )
+    with pytest.raises(RateLimitExceeded) as hl_exc1:
+        await market_data.get_live_market_snapshots(bot_hl, ["BTC/USDT:USDT"], max_age_ms=5_000)
+    assert hl_mids_calls == 1
+    assert ms_mod.quote_backoff_deadline_monotonic(hl_exc1.value) == 145.0
+
+    # At t=101, a second Hyperliquid reader hits the active embargo without dispatching allMids or symbol fetch
+    fake_now["t"] = 101.0
+    with pytest.raises(RateLimitExceeded) as hl_exc2:
+        await market_data.get_live_market_snapshots(bot_hl, ["ETH/USDT:USDT"], max_age_ms=5_000)
+    assert hl_exc2.value is hl_exc1.value
+    assert hl_mids_calls == 1
+    assert hl_sym_calls == 0
+
+    # 2a. MarketSnapshotProvider.raise_pending_failure preserves InvalidNonce alongside a timed 429
+    prov_mix = MarketSnapshotProvider(exchange_name="bybit", fetch_tickers=None)
+    t_rl, t_nonce = asyncio.create_task(asyncio.sleep(0)), asyncio.create_task(asyncio.sleep(0))
+    await asyncio.gather(t_rl, t_nonce)
+    exc_rl = _rl(45.0)
+    exc_nonce = InvalidNonce("clock drift")
+    prov_mix._pending_failures[t_rl] = exc_rl
+    prov_mix._pending_failures[t_nonce] = exc_nonce
+    with pytest.raises(RateLimitExceeded) as first_raise:
+        prov_mix.raise_pending_failure()
+    assert first_raise.value is exc_rl
+    with pytest.raises(InvalidNonce) as second_raise:
+        prov_mix.raise_pending_failure()
+    assert second_raise.value is exc_nonce
+    prov_mix.raise_pending_failure()
+
+    # 2b. hsl_live.Owner.acquire_quotes preserves InvalidNonce alongside a timed 429
+    owner = hsl_live.Owner.__new__(hsl_live.Owner)
+    owner._schedule_clock = lambda: fake_now["t"]
+    owner._current_io_retry = hsl_live.CurrentIoRetry()
+    owner.quotes = {}
+    owner._quote_tasks = {}
+    owner._quote_started = {}
+    owner._discard_quote_tasks = set()
+    owner._quote_cursor = 0
+
+    async def _raise(e):
+        raise e
+
+    tq_rl = asyncio.create_task(_raise(exc_rl))
+    tq_nonce = asyncio.create_task(_raise(exc_nonce))
+    await asyncio.wait({tq_rl, tq_nonce})
+    owner._quote_tasks = {"A/USDT:USDT": tq_rl, "B/USDT:USDT": tq_nonce}
+    owner._quote_started = {"A/USDT:USDT": 100.0, "B/USDT:USDT": 100.0}
+    with pytest.raises(RateLimitExceeded) as q_first:
+        await owner.acquire_quotes([])
+    assert q_first.value is exc_rl
+    with pytest.raises(InvalidNonce) as q_second:
+        await owner.acquire_quotes([])
+    assert q_second.value is exc_nonce
+    assert await owner.acquire_quotes([]) == {}

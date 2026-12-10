@@ -2009,7 +2009,22 @@ class Owner:
                         if not retry_state.is_handled_or_expired_backoff(exc, now=now_mono)
                     ]
                 if backoffs:
-                    raise select_dominant_backoff(backoffs)
+                    dominant = select_dominant_backoff(backoffs)
+                    if not isinstance(dominant, InvalidNonce):
+                        deferred_nonce = next(
+                            (exc for exc in backoffs if isinstance(exc, InvalidNonce)),
+                            None,
+                        )
+                        if (
+                            deferred_nonce is not None
+                            and getattr(self, "_deferred_quote_nonce", None) is None
+                        ):
+                            self._deferred_quote_nonce = deferred_nonce
+                    raise dominant
+            deferred_nonce = getattr(self, "_deferred_quote_nonce", None)
+            if deferred_nonce is not None:
+                self._deferred_quote_nonce = None
+                raise deferred_nonce
 
         collect()
         ordered = sorted(symbols)

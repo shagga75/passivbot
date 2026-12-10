@@ -930,13 +930,19 @@ class MarketSnapshotProvider:
         eligible = [task for task in self._pending_failures
                     if self._closing or not self._active_readers.get(task)]
         if eligible:
-            failures = [self._pending_failures.pop(task) for task in eligible]
+            popped = [(task, self._pending_failures.pop(task)) for task in eligible]
+            failures = [exc for _, exc in popped]
             if len(failures) == 1:
                 raise failures[0]
             backoffs = [exc for exc in failures if is_owner_directed_backoff(exc)]
             structural = [exc for exc in failures if not is_owner_directed_backoff(exc)]
             if backoffs and not structural:
-                raise select_dominant_backoff(backoffs)
+                dominant = select_dominant_backoff(backoffs)
+                for task, exc in popped:
+                    if isinstance(exc, InvalidNonce) and exc is not dominant:
+                        self._pending_failures[task] = exc
+                        break
+                raise dominant
             # A reader or lifecycle boundary receives every concurrent outcome.
             # Keep diagnostics bounded and free of connector exception text.
             error_types = sorted({bounded_exception_type(exc) for exc in failures})

@@ -599,12 +599,22 @@ async def get_live_market_snapshots(
         if symbol not in snapshots or not snapshots[symbol].is_valid()
     ]
     if missing and str(getattr(bot, "exchange", "") or "").lower() == "hyperliquid":
+        fallback_gate = (
+            getattr(provider, "_fallback_gate", None) if provider is not None else None
+        )
         try:
-            fetched = await bot.cca.fetch(
-                bot._hl_info_url(),
-                method="POST",
-                headers={"Content-Type": "application/json"},
-                body=json.dumps({"type": "allMids"}),
+            async def _fetch_all_mids():
+                return await bot.cca.fetch(
+                    bot._hl_info_url(),
+                    method="POST",
+                    headers={"Content-Type": "application/json"},
+                    body=json.dumps({"type": "allMids"}),
+                )
+
+            fetched = (
+                await fallback_gate.run(_fetch_all_mids, client=getattr(bot, "cca", None))
+                if fallback_gate is not None
+                else await _fetch_all_mids()
             )
             coin_to_sym = (
                 {v: k for k, v in bot.symbol_ids.items()} if bot.symbol_ids else {}
@@ -642,7 +652,14 @@ async def get_live_market_snapshots(
         ]
         if missing and hasattr(bot, "fetch_tickers_for_symbols"):
             try:
-                fetched_symbol_tickers = await bot.fetch_tickers_for_symbols(missing)
+                fetched_symbol_tickers = (
+                    await fallback_gate.run(
+                        lambda: bot.fetch_tickers_for_symbols(missing),
+                        client=getattr(bot, "cca", None),
+                    )
+                    if fallback_gate is not None
+                    else await bot.fetch_tickers_for_symbols(missing)
+                )
                 fetched_ms = _utc_ms()
                 for symbol, ticker in fetched_symbol_tickers.items():
                     if symbol not in missing or not isinstance(ticker, dict):
