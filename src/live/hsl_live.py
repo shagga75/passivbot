@@ -998,12 +998,9 @@ class CurrentIoRetry:
     )
 
     def is_handled_or_expired_backoff(self, exc: BaseException, *, now: float) -> bool:
-        from live.market_snapshot import quote_backoff_deadline_monotonic
-
-        if exc in self.handled_backoffs:
-            return True
-        deadline = quote_backoff_deadline_monotonic(exc)
-        return deadline is not None and now >= deadline
+        if isinstance(exc, InvalidNonce):
+            return False
+        return exc in self.handled_backoffs
 
     def effective_retry_after(
         self, exc: BaseException, *, now: float, retry_after: float

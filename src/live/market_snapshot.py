@@ -54,11 +54,16 @@ def is_owner_directed_backoff(exc: BaseException) -> bool:
 
 
 def select_dominant_backoff(backoffs: Iterable[BaseException]) -> BaseException:
-    """Choose the longest exchange-directed backoff (breaking ties toward InvalidNonce)."""
-    return max(
-        backoffs,
-        key=lambda exc: (_backoff_retry_after_seconds(exc), isinstance(exc, InvalidNonce)),
-    )
+    """Choose the backoff with the latest absolute deadline (or longest Retry-After), breaking ties toward InvalidNonce."""
+    now = time.monotonic()
+
+    def _key(exc: BaseException) -> tuple[float, float, bool]:
+        retry_after = _backoff_retry_after_seconds(exc)
+        deadline = quote_backoff_deadline_monotonic(exc)
+        until = deadline if deadline is not None else now + retry_after
+        return (until, retry_after, isinstance(exc, InvalidNonce))
+
+    return max(backoffs, key=_key)
 
 
 def quote_backoff_deadline_monotonic(exc: BaseException) -> Optional[float]:
@@ -127,23 +132,26 @@ class FallbackRequestGate:
         if exc in self._recorded_backoffs:
             return
         self._recorded_backoffs.add(exc)
-        existing_deadline = quote_backoff_deadline_monotonic(exc)
-        if existing_deadline is not None:
-            until = existing_deadline
+        retry_after = _backoff_retry_after_seconds(exc)
+        if retry_after > 0.0:
+            existing_deadline = quote_backoff_deadline_monotonic(exc)
+            if existing_deadline is not None:
+                until = existing_deadline
+            else:
+                until = time.monotonic() + retry_after
+                try:
+                    setattr(exc, "_quote_backoff_deadline_monotonic", until)
+                except Exception:
+                    pass
         else:
-            delay = max(1.0, _backoff_retry_after_seconds(exc))
-            until = time.monotonic() + delay
-            try:
-                setattr(exc, "_quote_backoff_deadline_monotonic", until)
-            except Exception:
-                pass
+            until = time.monotonic() + 1.0
         prev = self.active_backoff()
         if prev is not None and self._backoff_state is not None:
-            prev_until, _ = self._backoff_state
-            self._backoff_state = (
-                max(prev_until, until),
-                select_dominant_backoff((prev, exc)),
-            )
+            prev_until, prev_exc = self._backoff_state
+            if until > prev_until:
+                self._backoff_state = (until, exc)
+            elif until == prev_until:
+                self._backoff_state = (prev_until, select_dominant_backoff((prev_exc, exc)))
         else:
             self._backoff_state = (until, exc)
 

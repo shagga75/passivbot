@@ -3111,3 +3111,112 @@ async def test_r17_owner_consumes_replayed_backoff_without_restarting_retry_and_
         source_exc=exc3,
     ) is True
     assert retry_late.retry_at == 145.0
+
+
+@pytest.mark.asyncio
+async def test_r18_latest_absolute_deadline_and_first_seen_headerless_429_and_invalid_nonce(monkeypatch):
+    """Verify overlapping 429s propagate the later absolute deadline (146 > 145 despite 44 < 45) and first-seen headerless 429 / InvalidNonce still reach owner handling after fallback debounce expires."""
+    from ccxt.base.errors import InvalidNonce, RateLimitExceeded
+    from live import hsl_live, market_snapshot as ms_mod
+
+    fake_now = {"t": 100.0}
+    monkeypatch.setattr(ms_mod.time, "monotonic", lambda: fake_now["t"])
+
+    def _rl(delay: float | None) -> RateLimitExceeded:
+        err = RateLimitExceeded(f"rl-{delay}")
+        if delay is not None:
+            err.retry_after_seconds = delay
+        return err
+
+    # 1. Overlapping 429s: exc1 at t=100 (Retry-After 45 -> deadline 145), exc2 at t=102 (Retry-After 44 -> deadline 146)
+    gate = ms_mod.FallbackRequestGate(max_concurrency=1)
+    exc1 = _rl(45.0)
+    gate.record_backoff(exc1)
+    fake_now["t"] = 102.0
+    exc2 = _rl(44.0)
+    gate.record_backoff(exc2)
+
+    assert gate._backoff_state == (146.0, exc2)
+    assert gate.active_backoff() is exc2
+    assert ms_mod.select_dominant_backoff((exc1, exc2)) is exc2
+
+    # Provider pending-failure delivery also selects exc2 (deadline 146 > 145)
+    prov = MarketSnapshotProvider(exchange_name="bybit", fetch_tickers=None)
+    t1, t2 = asyncio.create_task(asyncio.sleep(0)), asyncio.create_task(asyncio.sleep(0))
+    await asyncio.gather(t1, t2)
+    prov._pending_failures[t1] = exc1
+    prov._pending_failures[t2] = exc2
+    with pytest.raises(RateLimitExceeded) as raised:
+        prov.raise_pending_failure()
+    assert raised.value is exc2
+    assert ms_mod.quote_backoff_deadline_monotonic(raised.value) == 146.0
+
+    # 2a. First-seen headerless 429 (no Retry-After) at t=100 collected at t=102 (after 1s fallback debounce):
+    #     must NOT be discarded; must reach ordinary/owner retry handling once, then deduplicate on replay.
+    fake_now["t"] = 100.0
+    hdrless_gate = ms_mod.FallbackRequestGate(max_concurrency=1)
+    exc_hdrless = _rl(None)
+    hdrless_gate.record_backoff(exc_hdrless)
+    assert ms_mod.quote_backoff_deadline_monotonic(exc_hdrless) is None
+
+    fake_now["t"] = 102.0
+    assert hdrless_gate.active_backoff() is None
+    owner = hsl_live.Owner.__new__(hsl_live.Owner)
+    owner._schedule_clock = lambda: fake_now["t"]
+    owner._current_io_retry = hsl_live.CurrentIoRetry()
+    owner.quotes = {}
+    owner._quote_tasks = {}
+    owner._quote_started = {}
+    owner._discard_quote_tasks = set()
+    owner._quote_cursor = 0
+    deferred = []
+    owner._defer_ordinary = lambda reason, **kw: deferred.append(reason)
+
+    async def _raise_hdrless():
+        raise exc_hdrless
+
+    t_ord = asyncio.create_task(_raise_hdrless())
+    await asyncio.wait({t_ord})
+    owner._ordinary = t_ord
+    owner._ordinary_started_ms = 1_000
+    with pytest.raises(RateLimitExceeded) as ord_exc:
+        owner._collect_completed_ordinary(2_000)
+    assert ord_exc.value is exc_hdrless
+    assert owner._current_io_retry.record_failure(
+        now=fake_now["t"],
+        category="exchange_backpressure",
+        error_type="RateLimitExceeded",
+        retry_after=0.0,
+        execution_delay=2.0,
+        source_exc=exc_hdrless,
+    ) is True
+    assert owner._current_io_retry.failures == 1
+    assert owner._current_io_retry.retry_at >= 112.0
+
+    # Second replay of the SAME headerless 429 is deduplicated cleanly
+    t_ord2 = asyncio.create_task(_raise_hdrless())
+    await asyncio.wait({t_ord2})
+    owner._ordinary = t_ord2
+    owner._ordinary_started_ms = 1_000
+    res2, _ = owner._collect_completed_ordinary(2_000)
+    assert res2 is None and deferred == ["prepared_market_inputs_unavailable"]
+    assert owner._current_io_retry.failures == 1
+
+    # 2b. First-seen InvalidNonce at t=200 collected at t=202 through acquire_quotes must propagate (never discarded)
+    fake_now["t"] = 200.0
+    exc_nonce = InvalidNonce("timestamp drift")
+    hdrless_gate.record_backoff(exc_nonce)
+    assert ms_mod.quote_backoff_deadline_monotonic(exc_nonce) is None
+
+    fake_now["t"] = 202.0
+
+    async def _raise_nonce():
+        raise exc_nonce
+
+    t_nonce = asyncio.create_task(_raise_nonce())
+    await asyncio.wait({t_nonce})
+    owner._quote_tasks = {"BTC/USDT:USDT": t_nonce}
+    owner._quote_started = {"BTC/USDT:USDT": 200.0}
+    with pytest.raises(InvalidNonce) as nonce_exc:
+        await owner.acquire_quotes([])
+    assert nonce_exc.value is exc_nonce
